@@ -5,6 +5,31 @@ Last updated 2026-10-17.
 
 ---
 
+### 🔎 2026-12-01 → 03: LIVE retro: no trades OK; cash idle (IB01 permission); 2FA touches; power
+- **No trades:** this is the rules working. Only DBC is 5/5, and the re-entry gate blocks it (29.93 vs 34.64).
+  See RETRO_LIVE_NO_TRADES_2026-12-01.md.
+- **Cash shield:**
+  - IB01 BUYs were rejected with Error 460 (no UK trading permission), leaving the account 100% cash from
+    Nov 27.
+  - **Reverted to SGOV:** `CASH_SHIELD_SYMBOL` was removed from the LIVE compose, and LIVE was redeployed
+    Dec 2 06:15 HKT.
+  - SGOV is still to be bought at the next US open, because the box was down Wed 21:07 → Thu 21:49.
+- **Permissions:** the same permission gap blocks all 6 LSEETF universe instruments (CSPX, EIMI, IGLN, ISLN,
+  IDTM, IHYA). LIVE has never filled one. The user needs to add Stocks → United Kingdom in Client Portal.
+- **2FA:** see RETRO_2FA_2026-12-03.md. There were 4 full-auths this week; only 1 was planned.
+  - 2 came from power losses (7 in ~5 weeks).
+  - 1 was a rejected 05:45 token, with no competing session logged.
+  - After the Wed power loss the PC sat at the sign-in screen for 24 h, and the whole stack stayed down.
+  - Fixes: UPS (F5); start at boot rather than at sign-in (F6); separate IBKR username (F1).
+- **WSL `/mnt/d` went stale** ("No such device"), which breaks LIVE deploys and the weekend cron. It was
+  remounted as root. Watch for it after reboots.
+- **Boot-time startup (F6b) built, not yet registered.**
+  - Scripts: `scripts/windows/boot-startup.ps1` and `setup-boot-startup.ps1`.
+  - The user runs the setup once as admin. It self-tests WSL from an S4U task first.
+  - At power-on it starts WSL (and with it the dashboards, paper gateway and cron) plus the tunnel, without
+    a sign-in. If nobody signs in within 5 min, it sends one critical push.
+  - The LIVE gateway still needs a sign-in and a touch.
+
 ### 🖥️ 2026-11-28: weekend display mode built (dashboards stay up, broker API off). Not deployed, not on
 - **Ask:** "keep quant live and quant paper displaying, the API just turns off". Spec:
   QUANT_WEEKEND_DISPLAY_SPEC.md (E1-E4 as recommended).
