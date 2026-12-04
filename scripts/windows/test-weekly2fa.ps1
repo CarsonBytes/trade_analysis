@@ -25,7 +25,8 @@ function Ast($f) { $e = $null; [System.Management.Automation.Language.Parser]::P
 # ---- 1. parse --------------------------------------------------------------------------
 foreach ($f in @('watchdog.ps1', 'scripts\windows\ibkr-common.ps1', 'scripts\windows\ibkr-live-login.ps1',
         'scripts\windows\ibkr-live-autostart.ps1', 'scripts\windows\weekly-touch.ps1',
-        'scripts\windows\restart-live-gateway.ps1', 'scripts\windows\ib-api-handshake.ps1')) {
+        'scripts\windows\restart-live-gateway.ps1', 'scripts\windows\ib-api-handshake.ps1',
+        'scripts\windows\proving-restart.ps1')) {
     $p = Join-Path $repo $f
     TC "parse $f" { $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$null, [ref]$e); Need ($e.Count -eq 0) (($e | ForEach-Object Message) -join '; ') }
 }
@@ -281,9 +282,11 @@ TC 'F3 re-page checkpoints: crossed only between pages' {
     foreach ($c in $cases) { Need ((Test-RepageDue ([datetime]$c[0]) ([datetime]$c[1]) $cfg) -eq $c[2]) "$($c[0]) -> $($c[1]) expected $($c[2])" }
 }
 TC 'F4 replay Tue Nov 24: rejected 05:45 token -> no prompt/page until 08:00, then one of each' {
-    $a = Act '2026-11-24 05:47' $true $false $null $true $false
+    # The user was asleep (nobody at the PC). Since IBKR_2FA_FLOOR_SPEC P1-a, a PRESENT user in
+    # the quiet window does get the prompt (covered in 8d), so presence is explicit here.
+    $a = Get-GatewayDownAction ([datetime]'2026-11-24 05:47') $true $false $null $true $false $cfg $false
     Need (-not $a.Launch -and -not $a.Page -and $a.Quiet) "05:47 launch=$($a.Launch) page=$($a.Page)"
-    $a = Act '2026-11-24 07:59' $true $false $null $true $false
+    $a = Get-GatewayDownAction ([datetime]'2026-11-24 07:59') $true $false $null $true $false $cfg $false
     Need (-not $a.Launch -and -not $a.Page) '07:59 acted'
     $a = Act '2026-11-24 08:00' $true $false $null $false $false
     Need ($a.Launch -and $a.Page -and $a.Kind -eq 'down') "08:00 launch=$($a.Launch) page=$($a.Page) kind=$($a.Kind)"
@@ -338,6 +341,156 @@ TC 'F2-F4 wired into the watchdog loop' {
     Need ($src -match 'Get-GatewayDownAction') 'watchdog does not call Get-GatewayDownAction'
     Need ($src -match 'Test-YubiKeyPresent') 'watchdog does not poll the key'
     Need ($src -notmatch 're-launching the passkey login\$tag') 'old per-re-prompt page still present'
+}
+
+# ---- 8d. IBKR_2FA_FLOOR_SPEC (2026-12-03): P1-a presence, R1 proving restart, R2 tidy stop ------
+function ActP($now, $key, $wait, $paged, $due, $busy, $present) {
+    Get-GatewayDownAction ([datetime]$now) $key $wait $(if ($paged) { [datetime]$paged } else { $null }) $due $busy $cfg $present
+}
+TC 'P1-a nobody at the PC: page, but no prompt' {
+    $a = ActP '2026-12-02 08:00' $true $false $null $true $false $false
+    Need ($a.Page -and $a.Kind -eq 'down' -and -not $a.Launch) "page=$($a.Page) launch=$($a.Launch)"
+    $a = ActP '2026-12-02 08:00' $true $false $null $true $false $true
+    Need ($a.Page -and $a.Launch) "present: page=$($a.Page) launch=$($a.Launch)"
+}
+TC 'P1-a replay Wed Dec 2: empty desk 08:00-20:30 -> 0 prompts (was 13), 3 checkpoint pages; prompt at 20:33 when back' {
+    $launch = 0; $pages = 0; $last = $null; $t = [datetime]'2026-12-02 08:00'
+    while ($t -lt [datetime]'2026-12-02 20:33') {
+        $a = ActP $t $true $false $last $true $false $false
+        if ($a.Launch) { $launch++ }; if ($a.Page) { $pages++; $last = $t }
+        $t = $t.AddMinutes(5)
+    }
+    Need ($launch -eq 0) "$launch prompts to an empty desk"
+    Need ($pages -eq 3) "$pages pages (expected 3: first page 08:00, checkpoints 12:00 and 18:00)"
+    $a = ActP '2026-12-02 20:33' $true $false $last $true $false $true
+    Need ($a.Launch -and -not $a.Page) "back at the PC: launch=$($a.Launch) page=$($a.Page)"
+    "0 prompts, $pages pages, prompt on return"
+}
+TC 'P1-a quiet window: present -> prompt without page; absent -> nothing' {
+    $a = ActP '2026-12-02 06:30' $true $false $null $true $false $true
+    Need ($a.Launch -and -not $a.Page) "present: launch=$($a.Launch) page=$($a.Page)"
+    $a = ActP '2026-12-02 06:30' $true $false $null $true $false $false
+    Need (-not $a.Launch -and -not $a.Page) "absent: launch=$($a.Launch) page=$($a.Page)"
+}
+TC 'P1-a key-absent / key-inserted rules unchanged by presence' {
+    $a = ActP '2026-12-02 12:00' $false $false $null $true $false $false
+    Need ($a.Page -and $a.Kind -eq 'nokey' -and -not $a.Launch) 'key absent'
+    $a = ActP '2026-12-02 12:10' $true $true '2026-12-02 12:00' $false $false $false
+    Need ($a.Launch -and $a.Kind -eq 'key-inserted') 'insert is presence by definition'
+}
+TC 'P1-a presence probe works in this session' {
+    $global:IbkrIdleOverride = $null
+    $s = Get-IdleSeconds
+    Need ($s -ge 0) "GetLastInputInfo returned $s"
+    $global:IbkrIdleOverride = 30; Need (Test-UserPresent 120) 'override 30s not present'
+    $global:IbkrIdleOverride = 900; Need (-not (Test-UserPresent 120)) 'override 900s present'
+    $global:IbkrIdleOverride = $null
+    "idle now {0:N0}s" -f $s
+}
+TC 'P1-a wired into the watchdog' {
+    $src = Get-Content (Join-Path $repo 'watchdog.ps1') -Raw
+    Need ($src -match 'Test-UserPresent') 'watchdog does not check presence'
+    Need ($src -match '\(Get-WeeklyConfig\) \$present') 'presence not passed to Get-GatewayDownAction'
+    Need ($src -match 'sit at the PC') 'page text does not tell an absent user to sit down'
+}
+$armed = [pscustomobject]@{ authHkt = '2026-12-01 21:49:25'; authCause = 'power-loss'; dueHkt = '2026-12-01 21:59:25'; status = 'due'; note = ''; sentHkt = ''; verdict = '' }
+function PD($now, $logged = $true, $present = $true, $busy = $false, $runs = 0, $hold = $false, $st = $armed) {
+    Get-ProvingDecision ([datetime]$now) $st $logged $present $busy $runs 345 $hold
+}
+TC 'R1 decision: Tue Dec 1 21:49 login (cause power-loss) -> runs 22:00 HKT (08:00 New York, before the open)' {
+    Need ((PD '2026-12-01 21:55').Action -eq 'wait') 'before due'
+    Need ((PD '2026-12-01 22:00').Action -eq 'run') 'pre-open should run'
+    Need ((PD '2026-12-01 22:00' -present $false).Action -eq 'wait') 'absent should wait'
+    Need ((PD '2026-12-01 22:35' -present $false).Action -eq 'wait') 'RTH (22:35 HKT = 09:35 ET) should wait'
+    Need ((PD '2026-12-02 00:00').Action -eq 'skip') 'should expire after 2 h'
+}
+TC 'R1 US market hours are New York time, DST-aware' {
+    foreach ($c in @(@('2026-12-01 22:29', $true), @('2026-12-01 22:20', $false), @('2026-12-02 04:59', $true), @('2026-12-02 05:10', $false),
+                     @('2026-07-01 21:35', $true), @('2026-07-01 21:20', $false), @('2026-12-05 23:00', $false), @('2026-12-08 01:00', $true))) {
+        Need ((Test-UsRth ([datetime]$c[0])) -eq $c[1]) "$($c[0]) HKT -> expected $($c[1])"
+    }
+}
+$sun = [pscustomobject]@{ authHkt = '2026-11-29 20:36:46'; authCause = 'weekly-touch'; dueHkt = '2026-11-29 20:46:46'; status = 'due'; note = ''; sentHkt = ''; verdict = '' }
+TC 'R1 decision: Sunday 20:36 weekly touch -> runs at 20:47 when present' {
+    Need ((PD '2026-11-29 20:47' -st $sun).Action -eq 'run') 'present+logged in should run'
+    Need ((PD '2026-11-29 20:47' -present $false -st $sun).Action -eq 'wait') 'absent should wait'
+    Need ((PD '2026-11-29 20:47' -logged $false -st $sun).Action -eq 'wait') 'not logged in should wait'
+    Need ((PD '2026-11-29 20:47' -busy $true -st $sun).Action -eq 'wait') 'busy should wait'
+    Need ((PD '2026-11-29 20:47' -runs 2 -st $sun).Action -eq 'skip') 'cap 2/24h should skip'
+    Need ((PD '2026-11-29 20:47' -hold $true -st $sun).Action -eq 'skip') 'weekend hold should skip'
+}
+TC 'R1 decision: within 60 min of the 05:45 daily restart -> skip; disarmed -> none' {
+    $early = [pscustomobject]@{ authHkt = '2026-12-02 04:40:00'; authCause = 'x'; dueHkt = '2026-12-02 05:00:00'; status = 'due'; note = ''; sentHkt = ''; verdict = '' }
+    $d = PD '2026-12-02 05:10' -st $early
+    Need ($d.Action -eq 'skip' -and $d.Note -match 'daily restart') "$($d.Action): $($d.Note)"
+    $done = [pscustomobject]@{ authHkt = '2026-11-29 20:36:46'; authCause = 'x'; dueHkt = '2026-11-29 20:46:46'; status = 'done'; note = ''; sentHkt = ''; verdict = 'accepted' }
+    Need ((PD '2026-11-29 20:50' -st $done).Action -eq 'none') 'done state must not run again'
+}
+TC 'R1 arming: fresh full auth arms (due +10 min); stale or token-login does not' {
+    $saved = $script:ProvingState; $script:ProvingState = Join-Path $env:TEMP "w2fa_prove_$PID.json"
+    try {
+        $fa = [pscustomobject]@{ kind = 'full-auth'; hkt = '2026-12-03 21:50:13 HKT'; cause = 'unknown' }
+        $s = Request-ProvingRestart @($fa) ([datetime]'2026-12-03 21:52')
+        Need ($s -and $s.status -eq 'due' -and $s.dueHkt -eq '2026-12-03 22:00:13') "armed: $($s | ConvertTo-Json -Compress)"
+        Need (Test-ProvingDue ([datetime]'2026-12-03 22:01') (Read-ProvingState)) 'not due at 22:01'
+        Need (-not (Test-ProvingDue ([datetime]'2026-12-03 21:59') (Read-ProvingState))) 'due too early'
+        Remove-Item $script:ProvingState -Force
+        Need ($null -eq (Request-ProvingRestart @($fa) ([datetime]'2026-12-04 05:00'))) 'stale (>6h) auth armed'
+        Need ($null -eq (Request-ProvingRestart @([pscustomobject]@{ kind = 'token-login'; hkt = '2026-12-03 21:50:13 HKT' }) ([datetime]'2026-12-03 21:52'))) 'token-login armed'
+    } finally { Remove-Item $script:ProvingState -Force -ErrorAction SilentlyContinue; $script:ProvingState = $saved }
+}
+TC 'R1 ledger: injected-line scans never arm a proving restart' {
+    $src = Get-Content (Join-Path $win 'ibkr-common.ps1') -Raw
+    Need ($src -match "ContainsKey\('IbcLines'\)\) \{ try \{ \`$null = Request-ProvingRestart") 'guard missing'
+}
+TC 'R1/R2 Send-IbcCommand: OK reply parsed; closed port -> refused' {
+    $port = Get-Random -Minimum 41000 -Maximum 49000
+    $job = Start-Job -ArgumentList $port -ScriptBlock {
+        param($p)
+        $l = [System.Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $p); $l.Start()
+        $c = $l.AcceptTcpClient(); $s = $c.GetStream(); $r = New-Object IO.StreamReader($s); $w = New-Object IO.StreamWriter($s)
+        $cmd = $r.ReadLine(); $w.WriteLine("OK got $cmd"); $w.Flush(); Start-Sleep -Milliseconds 500; $c.Close(); $l.Stop(); $cmd
+    }
+    try {
+        $ok = $null
+        for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
+            Start-Sleep -Milliseconds 250
+            $t = Send-IbcCommand 'RESTART' 5 $port
+            if ($t.Reply -ne 'refused') { $ok = $t }
+        }
+        Need ($ok -and $ok.Ok -and $ok.Reply -match 'OK got RESTART') "reply: $($ok.Reply)"
+    } finally { $job | Wait-Job -Timeout 10 | Out-Null; Remove-Job $job -Force }
+    $n = Send-IbcCommand 'STOP' 3 65531
+    Need ($n.Reply -eq 'refused' -and -not $n.Ok) "closed port: $($n.Reply)"
+}
+TC 'R1 config.ini: IBC command server on, loopback only' {
+    $p = (Select-String -Path 'C:\IBC-Live\config.ini' -Pattern '^CommandServerPort=(\d+)').Matches[0].Groups[1].Value
+    $b = (Select-String -Path 'C:\IBC-Live\config.ini' -Pattern '^BindAddress=(.*)$').Matches[0].Groups[1].Value.Trim()
+    $f = (Select-String -Path 'C:\IBC-Live\config.ini' -Pattern '^ControlFrom=(.*)$').Matches[0].Groups[1].Value.Trim()
+    Need ($p -eq '7462') "CommandServerPort=$p"
+    Need ($b -eq '127.0.0.1') "BindAddress='$b'"
+    Need ($f -eq '') "ControlFrom='$f' (must be empty: local host only)"
+    $live = [bool](Get-NetTCPConnection -LocalPort 7462 -State Listen -ErrorAction SilentlyContinue)
+    "port 7462 listening now: $live (on from the next IBC start)"
+}
+TC 'R2 Stop-IbcLive tries a tidy STOP before any kill; all stop sites use it' {
+    $src = Get-Content (Join-Path $win 'ibkr-common.ps1') -Raw
+    $fn = $src.Substring($src.IndexOf('function Stop-IbcLive'))
+    Need ($fn.IndexOf("Send-IbcCommand 'STOP'") -gt 0 -and $fn.IndexOf("Send-IbcCommand 'STOP'") -lt $fn.IndexOf('taskkill')) 'STOP not before taskkill'
+    foreach ($f in 'restart-live-gateway.ps1', 'weekly-touch.ps1', 'ibkr-live-login.ps1') {
+        $s = Get-Content (Join-Path $win $f) -Raw
+        Need ($s -notmatch 'taskkill') "$f still kills IBC directly"
+    }
+}
+TC 'R1 wired: watchdog dispatches proving-restart.ps1; dry run decides and changes nothing' {
+    $src = Get-Content (Join-Path $repo 'watchdog.ps1') -Raw
+    Need ($src -match 'Test-ProvingDue' -and $src -match 'proving-restart\.ps1') 'watchdog not wired'
+    $before = if (Test-Path $script:ProvingState) { Get-Content $script:ProvingState -Raw } else { '' }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $win 'proving-restart.ps1') -DryRun | Out-Null
+    Need ($LASTEXITCODE -in 0, 3) "exit $LASTEXITCODE"
+    $after = if (Test-Path $script:ProvingState) { Get-Content $script:ProvingState -Raw } else { '' }
+    Need ($before -eq $after) 'state file changed by -DryRun'
+    (Get-Content 'C:\IBC-Live\Logs\proving-restart.log' -Tail 1 -ErrorAction SilentlyContinue)
 }
 
 # ---- 8c. independence from the Claude app (RETRO_2FA_2026-11-24 §4b) ------------------------

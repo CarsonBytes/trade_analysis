@@ -5,6 +5,36 @@ Last updated 2026-10-17.
 
 ---
 
+### 🔑 2026-12-03: 2FA floor: why it isn't 1 touch/week yet, and F4 built (`IBKR_2FA_FLOOR_SPEC.md`)
+
+- **IBKR only needs the Sunday touch.** The ledger shows 9 full logins in 2 weeks: 2 planned, 2 from the PC
+  going down, 2 restart-token rejections, and 3 on the Nov 25 maintenance day.
+- **Most "power losses" were blue screens.** Of 11 unexpected shutdowns since Sep 27:
+  - 6 were bugchecks (4 × `0x1A`/`0x1240`, plus `0x1E` and `0x3B` with `amdkmdag.sys`);
+  - 1 was a power-button forced off (Dec 1);
+  - only 4 could be real power cuts.
+
+  Read the minidumps (needs admin) before buying a UPS.
+- **Token rejections only ever hit the first daily restart after a full login** (7 of 7). Gate G1 in
+  WEEKLY_2FA failed (2 rejections in 12 days), so E1 (a dedicated gateway username) is now due by that
+  spec's own rule.
+- **Built (F4):**
+  - R1 proving restart: IBC `RESTART` 10 min after each full login, while you're present;
+  - R2 tidy `STOP` before any kill;
+  - P1-a: a 2FA prompt only when the PC has seen input in the last 2 min.
+
+  `config.ini` now has the command server on 127.0.0.1:7462, live from the **Dec 4 05:45** restart. The
+  watchdog was restarted at 22:38 HKT. Tests: 75/75.
+- **Check on Dec 4:** port 7462 is listening after 05:45. At the first proving restart (Sun Dec 6 ~20:46 at
+  the latest), check `proving-restart.log` and that IBC re-applies `AutoRestartTime` 05:45.
+- **Open (user):**
+  - F1 crash dumps;
+  - F2 AMD driver + memory test;
+  - F3 UPS;
+  - F5 dedicated IBKR username;
+  - F6 offline gateway build;
+  - F7: power button / phone login on Dec 1?
+
 ### 🔎 2026-12-01 → 03: LIVE retro: no trades OK; cash idle (IB01 permission); 2FA touches; power
 - **No trades:** this is the rules working. Only DBC is 5/5, and the re-entry gate blocks it (29.93 vs 34.64).
   See RETRO_LIVE_NO_TRADES_2026-12-01.md.

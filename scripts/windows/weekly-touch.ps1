@@ -96,6 +96,7 @@ switch ($Phase) {
             Log 'conditional cold: stopping IBC-Live for the planned weekly login'
             Archive-IbcLogs 'weeklycold' | Out-Null
             Stop-IbcLive
+            Log "IBC-Live stopped ($script:LastStopHow; tidy = logged off at IBKR, IBKR_2FA_FLOOR_SPEC R2)"
             Start-Sleep -Seconds 5
         }
         Show-IbkrToast 'IBKR weekly touch NOW' 'The passkey prompt is starting -- touch the YubiKey when the Security dialog shows.'

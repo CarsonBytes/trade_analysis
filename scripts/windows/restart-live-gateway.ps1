@@ -37,19 +37,14 @@ if ($loginProcs) {
     exit 1
 }
 
-# 1. Kill the whole IBC-Live cmd tree (IBC's restart loop relaunches the gateway if only java dies).
-$procs = Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='cmd.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'IBC-Live' }
+# 1. Stop IBC-Live: tidy STOP via the IBC command server first (logs off at IBKR), then kill
+#    whatever is left of the cmd tree (IBKR_2FA_FLOOR_SPEC R2, 2026-12-03).
+$procs = @(Get-IbcLiveProcs)
 if ($procs) {
-    foreach ($p in ($procs | Where-Object { $_.Name -eq 'cmd.exe' })) {
-        taskkill /PID $p.ProcessId /T /F 2>$null | Out-Null
-    }
-    foreach ($p in $procs) {
-        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-    }
-    Log "killed $($procs.Count) IBC-Live process(es)"
+    Stop-IbcLive
+    Log "stopped $($procs.Count) IBC-Live process(es) ($script:LastStopHow)"
 } else {
-    Log "no IBC-Live process found -- nothing to kill"
+    Log "no IBC-Live process found -- nothing to stop"
 }
 
 # 2. Wait for port 4001 to be released (the gateway holds it until the process fully exits).

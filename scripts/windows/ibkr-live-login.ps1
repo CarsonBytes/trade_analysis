@@ -130,7 +130,7 @@ if ($state -ne 'none') {
     Stop-IbcLive
     Start-Sleep -Seconds 3
     if (Get-IbcLiveProcs) { Done 1 'could not clear the old IBC-Live session -- refusing to start a second one' -Page }
-    Log "old session cleared"
+    Log "old session cleared ($script:LastStopHow)"
 }
 
 $helperReady = [bool](Get-ScheduledTask -TaskPath '\IBKR\' -TaskName 'Passkey Helper' -ErrorAction SilentlyContinue)

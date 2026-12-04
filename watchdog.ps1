@@ -175,6 +175,21 @@ function Show-Toast($title, $text) {
     } catch { Write-Log "toast launch threw: $_" }
 }
 
+# Proving restart (IBKR_2FA_FLOOR_SPEC §2.3 R1): armed by the ledger after every full login,
+# dispatched here when due. The script waits for a safe moment by itself (single instance).
+function Test-ProvingRunning {
+    [bool](Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'proving-restart\.ps1' })
+}
+function Start-ProvingRestart {
+    try {
+        Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'D:\quant\scripts\windows\proving-restart.ps1'
+        ) -WorkingDirectory 'D:\quant' | Out-Null
+        return $true
+    } catch { Write-Log "proving restart launch threw: $_"; return $false }
+}
+
 function Start-LiveLogin {
     try {
         # Hidden + -Unattended: no console, no MessageBox, the process always exits
@@ -294,6 +309,7 @@ $gwCause = 'unknown'
 $gwPagedAt = $null              # HKT of the incident's last page
 $gwKeyWait = $false             # key seen absent -> launch on insert
 $gwNote = ''                    # last policy note logged (log on change only)
+$gwWasPresent = $true           # P1-a: presence last cycle (start $true: no false "arrived" edge)
 
 Write-Log ("watchdog started (every ${checkIntervalSec}s; paper:18080, live:18081; " +
            "container grace ${containerGraceCycles} cycles, WSL grace ${wslGraceCycles}, " +
@@ -324,6 +340,13 @@ while ($true) {
             } catch { }
         }
         $hold = $false; try { $hold = (Get-WeeklyWindow).InHold } catch { }
+        if ($cycle % 3 -eq 0) {
+            try {
+                if ((Test-ProvingDue) -and -not (Test-ProvingRunning)) {
+                    if (Start-ProvingRestart) { Write-Log "proving restart due -- dispatched proving-restart.ps1 (log: C:\IBC-Live\Logs\proving-restart.log)" }
+                }
+            } catch { Write-Log "proving check threw: $_" }
+        }
 
         if (Test-GatewayUp) {
             if ($gwFail -ge $gatewayGraceCycles) {
@@ -367,7 +390,13 @@ while ($true) {
                 }
                 $frozen = ($gwFail -ge $freezeAfterCycles) -and ((($gwFail - $freezeAfterCycles) % $freezeEveryCycles) -ge $actionCooldownCycles)
                 $now = Get-HktNow
-                $act = Get-GatewayDownAction $now (Test-YubiKeyPresent) $gwKeyWait $gwPagedAt (($gwCooldown -le 0) -and -not $frozen) (Test-LoginInProgress)
+                # P1-a (IBKR_2FA_FLOOR_SPEC §2.5): prompt only when someone is at the PC. Someone
+                # sitting down (absent -> present) gets a prompt at once, even inside the
+                # hourly re-prompt freeze.
+                $present = Test-UserPresent 120
+                $arrived = $present -and -not $gwWasPresent
+                $gwWasPresent = $present
+                $act = Get-GatewayDownAction $now (Test-YubiKeyPresent) $gwKeyWait $gwPagedAt (($gwCooldown -le 0) -and (-not $frozen -or $arrived)) (Test-LoginInProgress) (Get-WeeklyConfig) $present
                 $gwKeyWait = $act.KeyWait
                 if ($act.Note -and $act.Note -ne $gwNote) { Write-Log $act.Note }
                 $gwNote = $act.Note
@@ -378,8 +407,10 @@ while ($true) {
                     $gwPagedAt = $now
                     $pm = switch ($act.Kind) {
                         'nokey'      { "LIVE gateway down (cause=$gwCause, since $(Format-Hkt $gwSince)) and the YubiKey is NOT plugged in -- plug it into a port on the PC; the login starts by itself" }
-                        'checkpoint' { "LIVE gateway STILL down ($hrs, since $(Format-Hkt $gwSince), cause=$gwCause) -- passkey prompt re-launched; touch the YubiKey" }
-                        default      { "LIVE gateway down >2min (cause=$gwCause) -- launching the passkey login; touch the YubiKey" }
+                        'checkpoint' { if ($present) { "LIVE gateway STILL down ($hrs, since $(Format-Hkt $gwSince), cause=$gwCause) -- passkey prompt re-launched; touch the YubiKey" }
+                                       else { "LIVE gateway STILL down ($hrs, since $(Format-Hkt $gwSince), cause=$gwCause) -- sit at the PC (move the mouse) and the passkey prompt starts; then touch the YubiKey" } }
+                        default      { if ($present) { "LIVE gateway down >2min (cause=$gwCause) -- launching the passkey login; touch the YubiKey" }
+                                       else { "LIVE gateway down >2min (cause=$gwCause) -- sit at the PC (move the mouse) and the passkey prompt starts by itself; then touch the YubiKey" } }
                     }
                     Write-Log "PAGE ($($act.Kind)): $pm"
                     Send-Alert "critical" "gateway:ibc4001" $pm

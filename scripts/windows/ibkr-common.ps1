@@ -77,8 +77,54 @@ function Get-IbcLiveProcs {
     Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='cmd.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match 'IBC-Live' }
 }
-function Stop-IbcLive {
+# IBC command server (IBKR_2FA_FLOOR_SPEC §2.3; config.ini CommandServerPort=7462,
+# BindAddress=127.0.0.1). Replies are 'OK ...' / 'ERROR ...' lines (INFO lines are suppressed by
+# SuppressInfoMessages=yes). Returns Ok, Reply ('refused' = no command server listening).
+$script:IbcCmdPort = 7462
+function Send-IbcCommand([string]$Command, [int]$TimeoutSec = 10, [int]$Port = $script:IbcCmdPort) {
+    $r = [pscustomobject]@{ Ok = $false; Reply = '' }
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $c.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(3000) -or -not $c.Connected) { $r.Reply = 'refused'; return $r }
+        $c.EndConnect($ar)
+        $s = $c.GetStream()
+        $b = [Text.Encoding]::ASCII.GetBytes("$Command`r`n"); $s.Write($b, 0, $b.Length); $s.Flush()
+        $buf = New-Object byte[] 4096; $txt = ''; $t0 = [DateTime]::UtcNow
+        while (([DateTime]::UtcNow - $t0).TotalSeconds -lt $TimeoutSec) {
+            if ($s.DataAvailable) {
+                $n = $s.Read($buf, 0, $buf.Length); if ($n -le 0) { break }
+                $txt += [Text.Encoding]::ASCII.GetString($buf, 0, $n)
+                if ($txt -match '(?m)^(OK|ERROR)\b.*$') { break }
+            } else { Start-Sleep -Milliseconds 100 }
+        }
+        $r.Reply = $txt.Trim()
+        $r.Ok = ($txt -match '(?m)^OK\b')
+        try { $e = [Text.Encoding]::ASCII.GetBytes("EXIT`r`n"); $s.Write($e, 0, $e.Length) } catch { }
+    } catch {
+        $r.Reply = $(if ($_.Exception.Message -match 'refused|actively') { 'refused' } else { "error: $($_.Exception.Message)" })
+    } finally { $c.Close() }
+    return $r
+}
+function Stop-IbcLive([switch]$Force, [int]$GraceSec = 60) {
+    # R2 (IBKR_2FA_FLOOR_SPEC §2.3): a TIDY STOP first. IBC exits through the gateway's own
+    # File > Close, which logs the session off at IBKR. A kill leaves IBKR holding a session nobody
+    # ended; hypothesis H5 is that such a session later voids the NEXT login's restart token
+    # (6 of 7 token rejections followed an unclean end). If no command server is listening,
+    # or the processes outlive the grace, fall back to the kill.
     # Kill the whole cmd tree: IBC's own restart loop relaunches the gateway if only java dies.
+    $script:LastStopHow = 'nothing-running'
+    if (-not (Get-IbcLiveProcs)) { return }
+    $script:LastStopHow = 'killed'
+    if (-not $Force) {
+        $r = Send-IbcCommand 'STOP'
+        if ($r.Reply -ne 'refused' -and $r.Reply -notmatch '^error') {
+            $t0 = [DateTime]::UtcNow
+            while (([DateTime]::UtcNow - $t0).TotalSeconds -lt $GraceSec -and (Get-IbcLiveProcs | Where-Object { $_.Name -eq 'java.exe' })) { Start-Sleep -Seconds 2 }
+            if (-not (Get-IbcLiveProcs | Where-Object { $_.Name -eq 'java.exe' })) { $script:LastStopHow = 'tidy' }
+            else { $script:LastStopHow = "tidy-timeout ($($r.Reply))" }
+        } else { $script:LastStopHow = "killed (command server: $($r.Reply))" }
+    }
     foreach ($p in (Get-IbcLiveProcs | Where-Object { $_.Name -eq 'cmd.exe' })) { taskkill /PID $p.ProcessId /T /F 2>$null | Out-Null }
     foreach ($p in (Get-IbcLiveProcs)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
 }
@@ -307,10 +353,14 @@ function Test-RepageDue([datetime]$Since, [datetime]$Now = (Get-HktNow), $Cfg = 
 #   PromptDue   the re-prompt cadence allows a login launch now   LoginBusy  a login run is active
 # Returns Launch / Page / Kind (down|checkpoint|nokey|key-inserted) / KeyWait / Ack (treat as
 # paged: a human is present) / Quiet / Note (log line; the caller logs it when it changes).
-function Get-GatewayDownAction([datetime]$Now, [bool]$KeyPresent, [bool]$KeyWait, $PagedAt, [bool]$PromptDue, [bool]$LoginBusy, $Cfg = (Get-WeeklyConfig)) {
+#   Present     someone used this PC's keyboard/mouse in the last 2 min (P1-a, IBKR_2FA_FLOOR_SPEC
+#               §2.5). Dec 2: after the 05:45 rejection, 13 prompts went to an empty desk, hourly
+#               08:00 -> 20:34. Now a prompt is launched only when someone is at the PC; the page
+#               says "sit at the PC". Inside the quiet window a present user still gets the prompt.
+function Get-GatewayDownAction([datetime]$Now, [bool]$KeyPresent, [bool]$KeyWait, $PagedAt, [bool]$PromptDue, [bool]$LoginBusy, $Cfg = (Get-WeeklyConfig), [bool]$Present = $true) {
     $quiet = Test-QuietWindow $Now $Cfg
     $pageDue = (-not $quiet) -and ($null -eq $PagedAt -or (Test-RepageDue ([datetime]$PagedAt) $Now $Cfg))
-    $r = [pscustomobject]@{ Launch = $false; Page = $false; Kind = ''; KeyWait = $KeyWait; Ack = $false; Quiet = $quiet; Note = '' }
+    $r = [pscustomobject]@{ Launch = $false; Page = $false; Kind = ''; KeyWait = $KeyWait; Ack = $false; Quiet = $quiet; Note = ''; Present = $Present }
     if (-not $KeyPresent) {
         $r.KeyWait = $true
         $r.Note = 'YubiKey NOT plugged in -- no login launched; polling for the key, the login starts when it is inserted'
@@ -325,13 +375,114 @@ function Get-GatewayDownAction([datetime]$Now, [bool]$KeyPresent, [bool]$KeyWait
         return $r
     }
     if ($quiet) {
+        if ($Present -and $PromptDue -and -not $LoginBusy) {
+            $r.Launch = $true; $r.Ack = $true
+            $r.Note = "quiet window, but someone is at the PC -- launching the prompt (no page)"
+            return $r
+        }
         $r.Note = "quiet window $($Cfg.quietStart)-$($Cfg.quietEnd) HKT (US market shut) -- no prompt, no page until $($Cfg.quietEnd)"
         return $r
     }
     if ($pageDue) { $r.Page = $true; $r.Kind = $(if ($null -eq $PagedAt) { 'down' } else { 'checkpoint' }) }
     if ($LoginBusy) { $r.Note = 'login run still in progress (human may be fetching the key) -- waiting' }
+    elseif (-not $Present) { $r.Note = 'nobody at the PC (no keyboard/mouse input for 2+ min) -- no prompt; it starts when someone uses the PC' }
     elseif ($PromptDue -or $r.Page) { $r.Launch = $true }
     return $r
+}
+
+# ---------------------------------------------------------------- presence (P1-a)
+if (-not ('IbkrIdle' -as [type])) {
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class IbkrIdle {
+ [StructLayout(LayoutKind.Sequential)] struct LII { public uint cbSize; public uint dwTime; }
+ [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LII p);
+ // Seconds since the last keyboard/mouse input in THIS desktop session; -1 when unknown
+ // (no interactive session, e.g. a task with nobody signed in).
+ public static double Seconds() { LII l = new LII(); l.cbSize = (uint)Marshal.SizeOf(l);
+  if (!GetLastInputInfo(ref l)) return -1; return unchecked((uint)Environment.TickCount - l.dwTime) / 1000.0; } }
+"@
+}
+function Get-IdleSeconds {
+    if ($null -ne $global:IbkrIdleOverride) { return [double]$global:IbkrIdleOverride }
+    try { return [IbkrIdle]::Seconds() } catch { return -1 }
+}
+function Test-UserPresent([int]$MaxIdleSec = 120) {
+    $s = Get-IdleSeconds
+    return ($s -ge 0 -and $s -le $MaxIdleSec)
+}
+
+# ---------------------------------------------------------------- proving restart (R1)
+# IBKR_2FA_FLOOR_SPEC §2.3. Every IBKR-side token rejection on record hit the FIRST daily restart
+# after a full login; a token that survived one restart always lasted to Sunday. So after every
+# full login, while the human who just touched is still at the PC, restart the gateway once
+# through IBC's RESTART (the gateway's own auto-restart path, same token reuse as 05:45):
+#   accepted -> the risky first restart is behind us; 05:45 becomes the safe second one
+#   rejected -> the unavoidable extra touch happens NOW, not at 05:45 + a dark day
+$script:ProvingState = 'C:\IBC-Live\Logs\proving-restart.state.json'
+$script:ProvingDelayMin = 10
+$script:ProvingExpireMin = 120
+function Read-ProvingState {
+    if (Test-Path $script:ProvingState) { try { return (Get-Content $script:ProvingState -Raw | ConvertFrom-Json) } catch { } }
+    return $null
+}
+function Save-ProvingState($State) { $State | ConvertTo-Json | Set-Content -Path $script:ProvingState -Encoding UTF8 }
+function Get-AutoRestartMinutes {
+    # config.ini AutoRestartTime=05:45 AM -> minutes after midnight in the gateway clock (HKT)
+    $m = Select-String -Path 'C:\IBC-Live\config.ini' -Pattern '^AutoRestartTime=(.+)$' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $m) { return -1 }
+    try { $t = [datetime]::ParseExact($m.Matches[0].Groups[1].Value.Trim(), 'hh:mm tt', [Globalization.CultureInfo]::InvariantCulture); return $t.Hour * 60 + $t.Minute } catch { return -1 }
+}
+function Test-UsRth([datetime]$T) {
+    # $T is HKT. US regular hours 09:30-16:00 New York time, Mon-Fri, DST-aware (5 min margin).
+    # Most unplanned logins land 21:xx HKT, BEFORE the 22:30 winter open, so a fixed
+    # "21:30 HKT" window would have blocked the very cases this exists for (Nov 23, Dec 1).
+    try {
+        $tz = [TimeZoneInfo]::FindSystemTimeZoneById('Eastern Standard Time')
+        $et = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::SpecifyKind($T.AddHours(-8), 'Utc'), $tz)
+    } catch { return $true }   # unknown -> treat as market hours (wait), never restart blind
+    $dow = [int]$et.DayOfWeek; $hm = $et.Hour * 60 + $et.Minute
+    return ($dow -ge 1 -and $dow -le 5 -and $hm -ge 9 * 60 + 25 -and $hm -lt 16 * 60 + 5)
+}
+# Called with Update-TouchLedger's new entries: a fresh full auth (< 6 h old) arms one proving
+# restart. Returns the armed state or $null.
+function Request-ProvingRestart($Entries, [datetime]$Now = (Get-HktNow)) {
+    $fa = @($Entries | Where-Object { $_.kind -eq 'full-auth' }) | Select-Object -Last 1
+    if (-not $fa) { return $null }
+    $ts = [datetime]::ParseExact($fa.hkt.Substring(0, 19), 'yyyy-MM-dd HH:mm:ss', $null)
+    if (($Now - $ts).TotalHours -gt 6) { return $null }
+    $st = [pscustomobject]@{ authHkt = $ts.ToString('yyyy-MM-dd HH:mm:ss'); authCause = "$($fa.cause)"
+        dueHkt = $ts.AddMinutes($script:ProvingDelayMin).ToString('yyyy-MM-dd HH:mm:ss'); status = 'due'
+        note = ''; sentHkt = ''; verdict = '' }
+    try { Save-ProvingState $st } catch { }
+    return $st
+}
+function Test-ProvingDue([datetime]$Now = (Get-HktNow), $State = (Read-ProvingState)) {
+    if (-not $State -or $State.status -ne 'due') { return $false }
+    try { return ($Now -ge [datetime]::ParseExact($State.dueHkt, 'yyyy-MM-dd HH:mm:ss', $null)) } catch { return $false }
+}
+# Pure decision for one look at a due proving restart. Action: none | wait | skip | run.
+#   LoggedIn   API handshake OK     Present  input within 10 min     Busy  a login run / IBC start
+#   RecentRuns proving restarts actually sent in the last 24 h        ArMin AutoRestartTime (min)
+function Get-ProvingDecision([datetime]$Now, $State, [bool]$LoggedIn, [bool]$Present, [bool]$Busy, [int]$RecentRuns, [int]$ArMin, [bool]$InHold) {
+    $d = [pscustomobject]@{ Action = 'none'; Note = '' }
+    if (-not $State -or $State.status -ne 'due') { return $d }
+    $due = [datetime]::ParseExact($State.dueHkt, 'yyyy-MM-dd HH:mm:ss', $null)
+    if ($Now -lt $due) { $d.Action = 'wait'; $d.Note = "due at $($State.dueHkt) HKT"; return $d }
+    if ($Now -gt $due.AddMinutes($script:ProvingExpireMin)) { $d.Action = 'skip'; $d.Note = "expired: no safe moment within $($script:ProvingExpireMin) min of the login -- the next daily restart is the first one"; return $d }
+    if ($InHold) { $d.Action = 'skip'; $d.Note = 'weekend hold -- IBKR resets the session on Sunday anyway'; return $d }
+    if ($RecentRuns -ge 2) { $d.Action = 'skip'; $d.Note = 'cap: 2 proving restarts in the last 24 h already'; return $d }
+    if ($ArMin -ge 0) {
+        $nowMin = $Now.Hour * 60 + $Now.Minute
+        $until = ($ArMin - $nowMin + 1440) % 1440
+        if ($until -lt 60) { $d.Action = 'skip'; $d.Note = "the daily restart is $until min away -- it does the job"; return $d }
+    }
+    if (Test-UsRth $Now) { $d.Action = 'wait'; $d.Note = 'US market hours -- not restarting the gateway now'; return $d }
+    if (-not $LoggedIn) { $d.Action = 'wait'; $d.Note = 'gateway not logged in (yet) -- waiting'; return $d }
+    if ($Busy) { $d.Action = 'wait'; $d.Note = 'a login run or IBC start is in progress -- waiting'; return $d }
+    if (-not $Present) { $d.Action = 'wait'; $d.Note = 'nobody at the PC (no input for 10+ min) -- waiting so a rejection can be touched at once'; return $d }
+    $d.Action = 'run'; $d.Note = 'running the proving restart'
+    return $d
 }
 
 # ---------------------------------------------------------------- touch ledger
@@ -431,9 +582,17 @@ function Update-TouchLedger([string[]]$IbcLines, [string[]]$LauncherLines) {
             continue
         }
         if ($v.Verdict -eq 'accepted' -and ((Get-HktNow) - $v.Ts).TotalMinutes -lt 3) { continue }   # too early to judge
-        $new += [pscustomobject]([ordered]@{ id = $id; kind = 'warm-restart'; hkt = (Format-Hkt $v.Ts); verdict = $v.Verdict })
+        $w = [ordered]@{ id = $id; kind = 'warm-restart'; hkt = (Format-Hkt $v.Ts); verdict = $v.Verdict; trigger = 'daily' }
+        # A restart we sent via IBC RESTART (proving restart, R1) is not the 05:45 daily one.
+        $ps = Read-ProvingState
+        if ($ps -and $ps.sentHkt) {
+            try { if ([math]::Abs(($v.Ts - [datetime]::ParseExact($ps.sentHkt, 'yyyy-MM-dd HH:mm:ss', $null)).TotalMinutes) -lt 10) { $w.trigger = 'proving' } } catch { }
+        }
+        $new += [pscustomobject]$w
     }
     foreach ($e in $new) { Add-LedgerEntry $e }
+    # R1: a fresh full login arms one proving restart. Only on a real scan (tests inject lines).
+    if (-not $PSBoundParameters.ContainsKey('IbcLines')) { try { $null = Request-ProvingRestart $new } catch { } }
     return $new
 }
 function Test-WeekSatisfied([datetime]$Now = (Get-HktNow)) {
