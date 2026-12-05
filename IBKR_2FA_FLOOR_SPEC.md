@@ -2,6 +2,7 @@
 
 Status: **F4 BUILT 2026-12-03** (user: "Yes, build F4"): R1 proving restart, R2 tidy stop, P1-a
 prompt only when present. See §6. The other decisions (F1–F3, F5–F7) are still open.
+**P1-a amended 2026-12-04** (`RETRO_RELOGIN_2026-12-04.md` S1–S4, user: "Yes, build S1–S4"): see §2.5 and §7.
 
 User ask, 2026-12-03: "also make sure no need 2fa as less frequent as possible, retro and suggest spec, i
 thought it just need once 1 week?!"
@@ -202,6 +203,19 @@ the ledger.
 
 **P1-b.** Under P1-a, the hourly relaunch only runs while someone is present.
 
+**Amended 2026-12-04 (RETRO_RELOGIN_2026-12-04, built, §7).** The idle time alone read 0.0 s all morning on
+Dec 4 and a locked, empty desk got 25 launch decisions. Now:
+- **S1:** the quiet window (05:00–08:00) is silent again: no prompt and no page; only a YubiKey insert
+  launches.
+- **S2:** "present" = the session is **not locked** (no `LogonUI.exe` in it) **and** input in the last
+  2 min. After **2 auto-prompts with no touch, or 1 whose passkey dialog never appeared**, auto-prompts stop
+  for the incident. One page asks you to **unplug and replug the YubiKey** (or double-click *IBKR Live
+  Login*). A replug is detected even if it is faster than the 20 s poll (the key's last-arrival stamp
+  changes), and starts the login at once.
+- **S3:** at least 30 min between auto-prompts. A prompt that is still pending is adopted, never cleared
+  (that was already so).
+- **S4:** `passkey-helper.log` is stamped in HKT.
+
 ### 2.6 P2: Accounting (already listed)
 
 - Fix F7: ledger cause from `LastBootUpTime`, Kernel-Power 41 and the WER bugcheck. Causes become `crash`,
@@ -323,3 +337,29 @@ the quiet window now gets the prompt by design.
 
 The first live run comes after the next full login, at the latest the Sunday Dec 6 20:35 touch (proving
 restart ~20:46).
+
+## 7. Implementation record: S1–S4 (2026-12-04, ~19:30 HKT)
+
+From `RETRO_RELOGIN_2026-12-04.md` §4.
+
+- **`ibkr-common.ps1`**
+  - `Get-GatewayDownAction` gains `-AwaitReplug` and `-GapOk`:
+    - quiet window: nothing unless a key insert;
+    - awaiting a replug: no launch; checkpoint pages are `Kind='replug'`;
+    - gap not met: no launch, even on a checkpoint page.
+  - New `Test-SessionLocked` (`LogonUI.exe` in this session); `Test-UserPresent` returns false while locked.
+  - New `Test-AwaitReplug`, `Test-HelperNoDialogSince` (HKT-stamped lines only) and `Get-YubiKeyArrival`
+    (`DEVPKEY_Device_LastArrivalDate`).
+- **`watchdog.ps1`**
+  - Per incident: `$gwAutoPrompts`, `$gwFirstPromptAt`, `$gwAwaitReplug`, `$gwKeyArrival`; all reset on
+    recovery and at a new incident.
+  - `$promptGapCycles = 90` (30 min) after every launch.
+  - A replug is fed in as a key insert.
+  - The switch to awaiting a replug sends one `replug` page, or waits for the 08:00 checkpoint inside the
+    quiet window.
+- **`ibkr-passkey-helper.ps1`:** HKT stamps (`... HKT message`).
+- **`test-weekly2fa.ps1`:** new §8e (8 checks, including the Dec 4 replay → 1 prompt + 2 pages, then a
+  replug launches) and the helper added to the parse checks. **84/84 pass.**
+- The watchdog was restarted via Task Scheduler at 19:28 HKT (pid 30408); the gateway was untouched.
+- **Not yet verified live:** that `LogonUI.exe` is present while this PC is locked (Windows 11 build 26300),
+  and a real replug-to-launch. If the lock check misses, the 2-prompt cap still bounds the noise.

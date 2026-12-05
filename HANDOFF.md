@@ -5,6 +5,23 @@ Last updated 2026-10-17.
 
 ---
 
+### 🔑 2026-12-04: re-login loop fixed: locked PC = nobody there, replug to log in (`RETRO_RELOGIN_2026-12-04.md`)
+
+- **What happened:** Dec 4 05:45 token rejected (first restart after a full login, 8/8). Then 25 watchdog
+  launch decisions (11 IBC launches) from 05:46 to 08:56. The presence check read idle 0.0 s all morning
+  and the Dec 3 quiet-window exception let it prompt. No prompt reached the passkey dialog (locked screen).
+- **Built (S1–S4):**
+  - quiet window silent again;
+  - locked = absent;
+  - after 2 dead prompts (or 1 with no dialog), stop and page "**unplug and replug the YubiKey**". A replug
+    starts the login, even a fast one;
+  - ≥30 min between auto-prompts;
+  - the helper log is in HKT.
+- **Tests and watchdog:** `test-weekly2fa.ps1` 84/84; the watchdog restarted via Task Scheduler.
+- The 09:07 proving restart was **accepted**, so no touch is expected before Sunday 20:35.
+- **Still to verify:** the Dec 5 05:45 restart is accepted (`trigger=daily`), and the lock check on a real
+  lock.
+
 ### 🔑 2026-12-03: 2FA floor: why it isn't 1 touch/week yet, and F4 built (`IBKR_2FA_FLOOR_SPEC.md`)
 
 - **IBKR only needs the Sunday touch.** The ledger shows 9 full logins in 2 weeks: 2 planned, 2 from the PC

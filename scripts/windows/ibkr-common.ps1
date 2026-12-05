@@ -353,11 +353,18 @@ function Test-RepageDue([datetime]$Since, [datetime]$Now = (Get-HktNow), $Cfg = 
 #   PromptDue   the re-prompt cadence allows a login launch now   LoginBusy  a login run is active
 # Returns Launch / Page / Kind (down|checkpoint|nokey|key-inserted) / KeyWait / Ack (treat as
 # paged: a human is present) / Quiet / Note (log line; the caller logs it when it changes).
-#   Present     someone used this PC's keyboard/mouse in the last 2 min (P1-a, IBKR_2FA_FLOOR_SPEC
-#               §2.5). Dec 2: after the 05:45 rejection, 13 prompts went to an empty desk, hourly
-#               08:00 -> 20:34. Now a prompt is launched only when someone is at the PC; the page
-#               says "sit at the PC". Inside the quiet window a present user still gets the prompt.
-function Get-GatewayDownAction([datetime]$Now, [bool]$KeyPresent, [bool]$KeyWait, $PagedAt, [bool]$PromptDue, [bool]$LoginBusy, $Cfg = (Get-WeeklyConfig), [bool]$Present = $true) {
+#   Present     someone is at the PC (P1-a, IBKR_2FA_FLOOR_SPEC §2.5; RETRO_RELOGIN_2026-12-04 S2):
+#               the session is NOT locked and the keyboard/mouse was used in the last 2 min. Dec 2:
+#               13 prompts went to an empty desk; a prompt now starts only when someone is there.
+#   AwaitReplug (S2/S3) this incident's auto-prompts got nowhere (2 prompts, or 1 whose passkey
+#               dialog never appeared): no more auto-prompts. Only an explicit signal starts the
+#               next one: a YubiKey (re)insert (KeyWait, also a fast replug) or the desktop
+#               shortcut. Checkpoint pages say "replug the YubiKey" (Kind 'replug').
+#   GapOk       (S3) at least 30 min since this incident's last auto-launch.
+# S1 (RETRO_RELOGIN_2026-12-04): the quiet window is silent again -- no prompt and no page, even
+# if someone seems present; only a key insert launches there. The Dec 3 "present user gets the
+# prompt" exception made 25 launch decisions on Dec 4 05:46-07:56 (idle read 0 all morning).
+function Get-GatewayDownAction([datetime]$Now, [bool]$KeyPresent, [bool]$KeyWait, $PagedAt, [bool]$PromptDue, [bool]$LoginBusy, $Cfg = (Get-WeeklyConfig), [bool]$Present = $true, [bool]$AwaitReplug = $false, [bool]$GapOk = $true) {
     $quiet = Test-QuietWindow $Now $Cfg
     $pageDue = (-not $quiet) -and ($null -eq $PagedAt -or (Test-RepageDue ([datetime]$PagedAt) $Now $Cfg))
     $r = [pscustomobject]@{ Launch = $false; Page = $false; Kind = ''; KeyWait = $KeyWait; Ack = $false; Quiet = $quiet; Note = ''; Present = $Present }
@@ -375,19 +382,48 @@ function Get-GatewayDownAction([datetime]$Now, [bool]$KeyPresent, [bool]$KeyWait
         return $r
     }
     if ($quiet) {
-        if ($Present -and $PromptDue -and -not $LoginBusy) {
-            $r.Launch = $true; $r.Ack = $true
-            $r.Note = "quiet window, but someone is at the PC -- launching the prompt (no page)"
-            return $r
-        }
-        $r.Note = "quiet window $($Cfg.quietStart)-$($Cfg.quietEnd) HKT (US market shut) -- no prompt, no page until $($Cfg.quietEnd)"
+        $r.Note = "quiet window $($Cfg.quietStart)-$($Cfg.quietEnd) HKT (US market shut) -- no prompt, no page until $($Cfg.quietEnd) (replug the YubiKey to log in now)"
+        return $r
+    }
+    if ($AwaitReplug) {
+        if ($pageDue) { $r.Page = $true; $r.Kind = 'replug' }
+        $r.Note = 'auto-prompts got no touch -- waiting for a YubiKey replug (or the IBKR Live Login shortcut); no more auto-prompts this incident'
         return $r
     }
     if ($pageDue) { $r.Page = $true; $r.Kind = $(if ($null -eq $PagedAt) { 'down' } else { 'checkpoint' }) }
     if ($LoginBusy) { $r.Note = 'login run still in progress (human may be fetching the key) -- waiting' }
-    elseif (-not $Present) { $r.Note = 'nobody at the PC (no keyboard/mouse input for 2+ min) -- no prompt; it starts when someone uses the PC' }
+    elseif (-not $Present) { $r.Note = 'nobody at the PC (locked, or no keyboard/mouse input for 2+ min) -- no prompt; it starts when someone unlocks/uses the PC or replugs the YubiKey' }
+    elseif (-not $GapOk) { $r.Note = 'last auto-prompt under 30 min ago -- waiting (S3)' }
     elseif ($PromptDue -or $r.Page) { $r.Launch = $true }
     return $r
+}
+# S2: the incident stops auto-prompting once its prompts got nowhere. $AutoPrompts = watchdog
+# auto-launches this incident (key-insert launches excluded); $NoDialog = the passkey helper
+# logged "no Security dialog" since the first of them (the screen was locked/asleep/off, so
+# nobody could touch).
+function Test-AwaitReplug([int]$AutoPrompts, [bool]$NoDialog) {
+    return ($AutoPrompts -ge 2) -or ($AutoPrompts -ge 1 -and $NoDialog)
+}
+# True when passkey-helper.log has "no Security dialog" stamped at/after $SinceHkt. Only HKT-stamped
+# lines count (S4, 2026-12-04); older lines were Windows local time (EST) and are ignored.
+function Test-HelperNoDialogSince([datetime]$SinceHkt, [string[]]$Lines) {
+    if (-not $PSBoundParameters.ContainsKey('Lines')) { $Lines = @(Get-Content 'C:\IBC-Live\Logs\passkey-helper.log' -Tail 200 -ErrorAction SilentlyContinue) }
+    foreach ($l in $Lines) {
+        if ($l -notmatch '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) HKT .*no Security dialog') { continue }
+        try { if ([datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $null) -ge $SinceHkt) { return $true } } catch { }
+    }
+    return $false
+}
+# A YubiKey replug, even one faster than the 20 s poll, changes the device's last-arrival time.
+# Returns '' when no key is present or the property is unreadable.
+function Get-YubiKeyArrival {
+    if ($null -ne $global:IbkrKeyArrivalOverride) { return "$global:IbkrKeyArrivalOverride" }
+    try {
+        $k = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^USB\\VID_1050' } | Select-Object -First 1
+        if (-not $k) { return '' }
+        $d = (Get-PnpDeviceProperty -InstanceId $k.InstanceId -KeyName DEVPKEY_Device_LastArrivalDate -ErrorAction Stop).Data
+        return ('{0}|{1}' -f $k.InstanceId, ([datetime]$d).ToUniversalTime().ToString('o'))
+    } catch { return '' }
 }
 
 # ---------------------------------------------------------------- presence (P1-a)
@@ -407,7 +443,18 @@ function Get-IdleSeconds {
     if ($null -ne $global:IbkrIdleOverride) { return [double]$global:IbkrIdleOverride }
     try { return [IbkrIdle]::Seconds() } catch { return -1 }
 }
+# S2: a locked session is never "present" -- the passkey dialog cannot appear on the lock screen.
+# LogonUI.exe runs in this session while it is locked. Dec 4: idle read 0.0 s all morning (RustDesk,
+# a Steam controller or the 8 kHz mouse), so idle alone said "present" to a locked PC for 3 h.
+function Test-SessionLocked {
+    if ($null -ne $global:IbkrLockedOverride) { return [bool]$global:IbkrLockedOverride }
+    try {
+        $sid = (Get-Process -Id $PID).SessionId
+        return [bool](Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sid })
+    } catch { return $false }
+}
 function Test-UserPresent([int]$MaxIdleSec = 120) {
+    if (Test-SessionLocked) { return $false }
     $s = Get-IdleSeconds
     return ($s -ge 0 -and $s -le $MaxIdleSec)
 }

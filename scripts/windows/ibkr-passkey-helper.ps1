@@ -17,7 +17,9 @@
 # request file written by ibkr-live-login.ps1 (so it never fires on someone else's prompt).
 $Log = 'C:\IBC-Live\Logs\passkey-helper.log'
 $Req = 'C:\IBC-Live\Logs\passkey-helper.request'
-function Log($m) { "{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $m | Add-Content -Path $Log -Encoding UTF8 }
+# HKT like every other IBKR log (RETRO_RELOGIN_2026-12-04 S4; before 2026-12-04 this log was
+# Windows local time, EST). The watchdog reads "no Security dialog" lines by their HKT stamp.
+function Log($m) { "{0:yyyy-MM-dd HH:mm:ss} HKT {1}" -f [DateTime]::UtcNow.AddHours(8), $m | Add-Content -Path $Log -Encoding UTF8 }
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 Add-Type @"

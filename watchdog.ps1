@@ -102,6 +102,9 @@ $relayGraceCycles   = 6
 #  - RETRO_2FA_2026-11-24 F2-F4 (ibkr-common.ps1 Get-GatewayDownAction): key absent -> no
 #    launch, poll the key, launch on insert; ONE page per incident + checkpoint re-pages
 #    (08:00/12:00/18:00/21:30 HKT); quiet window 05:00-08:00 HKT: no prompt, no page.
+#  - RETRO_RELOGIN_2026-12-04 S1-S3: a locked PC is "nobody there"; >= 30 min between
+#    auto-prompts; after 2 auto-prompts with no touch (or 1 whose passkey dialog never appeared)
+#    no more auto-prompts -- one page asks for a YubiKey replug, which starts the login.
 #  - the touch ledger is refreshed every ~5 min; failing \IBKR\* tasks page (hourly check).
 $freezeAfterCycles = 360   # 2h
 $freezeEveryCycles = 180   # then every 1h
@@ -310,6 +313,11 @@ $gwPagedAt = $null              # HKT of the incident's last page
 $gwKeyWait = $false             # key seen absent -> launch on insert
 $gwNote = ''                    # last policy note logged (log on change only)
 $gwWasPresent = $true           # P1-a: presence last cycle (start $true: no false "arrived" edge)
+$gwAutoPrompts = 0              # S2: watchdog auto-launches this incident (key-insert launches excluded)
+$gwFirstPromptAt = $null        # S2: HKT of the incident's first auto-launch
+$gwAwaitReplug = $false         # S2: auto-prompts got nowhere -> wait for a key replug / the shortcut
+$gwKeyArrival = ''              # S2: YubiKey last-arrival stamp last cycle (a change = replugged)
+$promptGapCycles = 90           # S3 (RETRO_RELOGIN_2026-12-04): >= 30 min between auto-launches
 
 Write-Log ("watchdog started (every ${checkIntervalSec}s; paper:18080, live:18081; " +
            "container grace ${containerGraceCycles} cycles, WSL grace ${wslGraceCycles}, " +
@@ -357,6 +365,7 @@ while ($true) {
             } elseif ($gwFail -gt 0) { Write-Log "LIVE gateway responding again" }
             $gwFail = 0
             $gwSince = $null; $gwPagedAt = $null; $gwKeyWait = $false; $gwNote = ''
+            $gwAutoPrompts = 0; $gwFirstPromptAt = $null; $gwAwaitReplug = $false; $gwKeyArrival = ''
         } else {
             $gwFail++
             if ($gwFail -eq 1) {
@@ -371,6 +380,7 @@ while ($true) {
                 $gwSince = (Get-HktNow).AddSeconds(-$gatewayGraceCycles * $checkIntervalSec)
                 $gwCause = $cause; $gwPagedAt = $null; $gwKeyWait = $false; $gwNote = ''
                 $gwCooldown = 0
+                $gwAutoPrompts = 0; $gwFirstPromptAt = $null; $gwAwaitReplug = $false; $gwKeyArrival = ''
                 if ($hold) {
                     $wk = Get-WeeklyWindow
                     Write-Log "LIVE gateway down (cause=$cause) during the WEEKEND HOLD -- no login, no page; weekly touch at $(Format-Hkt $wk.Touch)"
@@ -390,13 +400,34 @@ while ($true) {
                 }
                 $frozen = ($gwFail -ge $freezeAfterCycles) -and ((($gwFail - $freezeAfterCycles) % $freezeEveryCycles) -ge $actionCooldownCycles)
                 $now = Get-HktNow
-                # P1-a (IBKR_2FA_FLOOR_SPEC §2.5): prompt only when someone is at the PC. Someone
-                # sitting down (absent -> present) gets a prompt at once, even inside the
-                # hourly re-prompt freeze.
+                # P1-a (IBKR_2FA_FLOOR_SPEC §2.5) + RETRO_RELOGIN_2026-12-04 S2: prompt only when
+                # someone is at the PC (unlocked + recent input). Sitting down (absent -> present,
+                # e.g. unlocking) gets a prompt at once, even inside the hourly re-prompt freeze.
                 $present = Test-UserPresent 120
                 $arrived = $present -and -not $gwWasPresent
                 $gwWasPresent = $present
-                $act = Get-GatewayDownAction $now (Test-YubiKeyPresent) $gwKeyWait $gwPagedAt (($gwCooldown -le 0) -and (-not $frozen -or $arrived)) (Test-LoginInProgress) (Get-WeeklyConfig) $present
+                # S2: a replug -- even one faster than this 20 s poll -- changes the key's arrival stamp.
+                $arr = Get-YubiKeyArrival
+                $replugged = [bool]($gwKeyArrival -and $arr -and $arr -ne $gwKeyArrival)
+                $gwKeyArrival = $arr
+                if ($replugged) { Write-Log "YubiKey replugged (arrival stamp changed)" }
+                # S2/S3: stop auto-prompting once this incident's prompts got nowhere.
+                if (-not $gwAwaitReplug -and $gwAutoPrompts -gt 0 -and -not (Test-LoginInProgress)) {
+                    $noDlg = Test-HelperNoDialogSince $gwFirstPromptAt
+                    if (Test-AwaitReplug $gwAutoPrompts $noDlg) {
+                        $gwAwaitReplug = $true
+                        $why = if ($noDlg) { 'the passkey dialog never appeared (screen locked, asleep or off)' } else { "$gwAutoPrompts prompts got no touch" }
+                        $pm = "LIVE gateway STILL down (since $(Format-Hkt $gwSince), cause=$gwCause): $why. No more automatic prompts -- when you are at the PC, unplug and replug the YubiKey (or double-click IBKR Live Login); the login starts at once, then touch the key"
+                        if (Test-QuietWindow $now) { Write-Log "now waiting for a YubiKey replug ($why); quiet window -- the $((Get-WeeklyConfig).quietEnd) checkpoint page will ask for it" }
+                        else {
+                            Write-Log "PAGE (replug): $pm"
+                            Send-Alert "critical" "gateway:ibc4001" $pm
+                            $gwPagedAt = $now
+                        }
+                    }
+                }
+                $gapOk = ($gwCooldown -le 0)
+                $act = Get-GatewayDownAction $now (Test-YubiKeyPresent) ($gwKeyWait -or $replugged) $gwPagedAt ($gapOk -and (-not $frozen -or $arrived)) (Test-LoginInProgress) (Get-WeeklyConfig) $present $gwAwaitReplug $gapOk
                 $gwKeyWait = $act.KeyWait
                 if ($act.Note -and $act.Note -ne $gwNote) { Write-Log $act.Note }
                 $gwNote = $act.Note
@@ -405,22 +436,28 @@ while ($true) {
                 $hrs = '{0:N1}h' -f ($mins / 60)
                 if ($act.Page) {
                     $gwPagedAt = $now
+                    $sit = 'when you are at the PC, unlock it (or unplug and replug the YubiKey) and the passkey prompt starts; then touch the YubiKey'
                     $pm = switch ($act.Kind) {
                         'nokey'      { "LIVE gateway down (cause=$gwCause, since $(Format-Hkt $gwSince)) and the YubiKey is NOT plugged in -- plug it into a port on the PC; the login starts by itself" }
-                        'checkpoint' { if ($present) { "LIVE gateway STILL down ($hrs, since $(Format-Hkt $gwSince), cause=$gwCause) -- passkey prompt re-launched; touch the YubiKey" }
-                                       else { "LIVE gateway STILL down ($hrs, since $(Format-Hkt $gwSince), cause=$gwCause) -- sit at the PC (move the mouse) and the passkey prompt starts; then touch the YubiKey" } }
-                        default      { if ($present) { "LIVE gateway down >2min (cause=$gwCause) -- launching the passkey login; touch the YubiKey" }
-                                       else { "LIVE gateway down >2min (cause=$gwCause) -- sit at the PC (move the mouse) and the passkey prompt starts by itself; then touch the YubiKey" } }
+                        'replug'     { "LIVE gateway STILL down ($hrs, since $(Format-Hkt $gwSince), cause=$gwCause) -- waiting for you: unplug and replug the YubiKey (or double-click IBKR Live Login), then touch the key" }
+                        'checkpoint' { if ($act.Launch) { "LIVE gateway STILL down ($hrs, since $(Format-Hkt $gwSince), cause=$gwCause) -- passkey prompt re-launched; touch the YubiKey" }
+                                       else { "LIVE gateway STILL down ($hrs, since $(Format-Hkt $gwSince), cause=$gwCause) -- $sit" } }
+                        default      { if ($act.Launch) { "LIVE gateway down >2min (cause=$gwCause) -- launching the passkey login; touch the YubiKey" }
+                                       else { "LIVE gateway down >2min (cause=$gwCause) -- $sit" } }
                     }
                     Write-Log "PAGE ($($act.Kind)): $pm"
                     Send-Alert "critical" "gateway:ibc4001" $pm
                     if ($act.Kind -eq 'nokey') { Show-Toast "LIVE IB Gateway down -- YubiKey not plugged in" "Plug the YubiKey into a port on the PC; the passkey login starts by itself." }
                 }
                 if ($act.Launch) {
-                    $gwCooldown = $actionCooldownCycles
+                    $gwCooldown = $promptGapCycles
+                    if ($act.Kind -ne 'key-inserted') {
+                        $gwAutoPrompts++
+                        if ($null -eq $gwFirstPromptAt) { $gwFirstPromptAt = $now }
+                    }
                     $tag = if ($act.Kind -eq 'key-inserted') { 'key inserted' } elseif ($act.Page) { "page: $($act.Kind)" } elseif ($gwFail -ge $freezeAfterCycles) { 'hourly re-prompt, down 2h+' } else { 're-prompt' }
                     Show-Toast "LIVE IB Gateway down" "Launching the passkey prompt -- touch the YubiKey when it appears."
-                    if (Start-LiveLogin) { Write-Log "auto-launched ibkr-live-login.ps1 (down ${mins}min; $tag)" }
+                    if (Start-LiveLogin) { Write-Log "auto-launched ibkr-live-login.ps1 (down ${mins}min; $tag; auto-prompts this incident: $gwAutoPrompts)" }
                 }
             }
         }

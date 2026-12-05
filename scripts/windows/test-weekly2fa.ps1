@@ -26,7 +26,7 @@ function Ast($f) { $e = $null; [System.Management.Automation.Language.Parser]::P
 foreach ($f in @('watchdog.ps1', 'scripts\windows\ibkr-common.ps1', 'scripts\windows\ibkr-live-login.ps1',
         'scripts\windows\ibkr-live-autostart.ps1', 'scripts\windows\weekly-touch.ps1',
         'scripts\windows\restart-live-gateway.ps1', 'scripts\windows\ib-api-handshake.ps1',
-        'scripts\windows\proving-restart.ps1')) {
+        'scripts\windows\proving-restart.ps1', 'scripts\windows\ibkr-passkey-helper.ps1')) {
     $p = Join-Path $repo $f
     TC "parse $f" { $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$null, [ref]$e); Need ($e.Count -eq 0) (($e | ForEach-Object Message) -join '; ') }
 }
@@ -282,10 +282,12 @@ TC 'F3 re-page checkpoints: crossed only between pages' {
     foreach ($c in $cases) { Need ((Test-RepageDue ([datetime]$c[0]) ([datetime]$c[1]) $cfg) -eq $c[2]) "$($c[0]) -> $($c[1]) expected $($c[2])" }
 }
 TC 'F4 replay Tue Nov 24: rejected 05:45 token -> no prompt/page until 08:00, then one of each' {
-    # The user was asleep (nobody at the PC). Since IBKR_2FA_FLOOR_SPEC P1-a, a PRESENT user in
-    # the quiet window does get the prompt (covered in 8d), so presence is explicit here.
+    # The user was asleep (nobody at the PC). RETRO_RELOGIN_2026-12-04 S1: presence makes no
+    # difference in the quiet window either (8e), so both are checked.
     $a = Get-GatewayDownAction ([datetime]'2026-11-24 05:47') $true $false $null $true $false $cfg $false
     Need (-not $a.Launch -and -not $a.Page -and $a.Quiet) "05:47 launch=$($a.Launch) page=$($a.Page)"
+    $a = Get-GatewayDownAction ([datetime]'2026-11-24 05:47') $true $false $null $true $false $cfg $true
+    Need (-not $a.Launch -and -not $a.Page) "05:47 'present' launch=$($a.Launch) page=$($a.Page)"
     $a = Get-GatewayDownAction ([datetime]'2026-11-24 07:59') $true $false $null $true $false $cfg $false
     Need (-not $a.Launch -and -not $a.Page) '07:59 acted'
     $a = Act '2026-11-24 08:00' $true $false $null $false $false
@@ -366,9 +368,9 @@ TC 'P1-a replay Wed Dec 2: empty desk 08:00-20:30 -> 0 prompts (was 13), 3 check
     Need ($a.Launch -and -not $a.Page) "back at the PC: launch=$($a.Launch) page=$($a.Page)"
     "0 prompts, $pages pages, prompt on return"
 }
-TC 'P1-a quiet window: present -> prompt without page; absent -> nothing' {
+TC 'S1 quiet window: present or absent -> nothing (the Dec 3 exception is reverted)' {
     $a = ActP '2026-12-02 06:30' $true $false $null $true $false $true
-    Need ($a.Launch -and -not $a.Page) "present: launch=$($a.Launch) page=$($a.Page)"
+    Need (-not $a.Launch -and -not $a.Page) "present: launch=$($a.Launch) page=$($a.Page)"
     $a = ActP '2026-12-02 06:30' $true $false $null $true $false $false
     Need (-not $a.Launch -and -not $a.Page) "absent: launch=$($a.Launch) page=$($a.Page)"
 }
@@ -382,16 +384,101 @@ TC 'P1-a presence probe works in this session' {
     $global:IbkrIdleOverride = $null
     $s = Get-IdleSeconds
     Need ($s -ge 0) "GetLastInputInfo returned $s"
+    $global:IbkrLockedOverride = $false
     $global:IbkrIdleOverride = 30; Need (Test-UserPresent 120) 'override 30s not present'
     $global:IbkrIdleOverride = 900; Need (-not (Test-UserPresent 120)) 'override 900s present'
-    $global:IbkrIdleOverride = $null
+    $global:IbkrIdleOverride = $null; $global:IbkrLockedOverride = $null
     "idle now {0:N0}s" -f $s
 }
 TC 'P1-a wired into the watchdog' {
     $src = Get-Content (Join-Path $repo 'watchdog.ps1') -Raw
     Need ($src -match 'Test-UserPresent') 'watchdog does not check presence'
     Need ($src -match '\(Get-WeeklyConfig\) \$present') 'presence not passed to Get-GatewayDownAction'
-    Need ($src -match 'sit at the PC') 'page text does not tell an absent user to sit down'
+    Need ($src -match 'when you are at the PC, unlock it') 'page text does not tell an absent user what to do'
+}
+# ---- 8e. RETRO_RELOGIN_2026-12-04: S1 quiet window, S2 explicit presence, S3 gap, S4 HKT helper log
+function ActS($now, $paged, $due, $present, $await, $gap, $key = $true, $wait = $false, $busy = $false) {
+    Get-GatewayDownAction ([datetime]$now) $key $wait $(if ($paged) { [datetime]$paged } else { $null }) $due $busy $cfg $present $await $gap
+}
+TC 'S2 a locked session is never present, whatever the idle time says' {
+    $global:IbkrIdleOverride = 0
+    $global:IbkrLockedOverride = $true;  Need (-not (Test-UserPresent 120)) 'locked + idle 0 counted as present'
+    $global:IbkrLockedOverride = $false; Need (Test-UserPresent 120) 'unlocked + idle 0 not present'
+    $global:IbkrIdleOverride = $null; $global:IbkrLockedOverride = $null
+    "locked now: $(Test-SessionLocked)"
+}
+TC 'S2 await-replug rule: 2 auto-prompts, or 1 whose dialog never appeared' {
+    Need (-not (Test-AwaitReplug 0 $true)) '0 prompts'
+    Need (-not (Test-AwaitReplug 1 $false)) '1 prompt, dialog appeared'
+    Need (Test-AwaitReplug 1 $true) '1 prompt, no dialog'
+    Need (Test-AwaitReplug 2 $false) '2 prompts'
+}
+TC 'S2 awaiting a replug: no prompt even when present and due; checkpoint pages ask for the replug; insert launches' {
+    $a = ActS '2026-12-04 09:30' '2026-12-04 08:02' $true $true $true $true
+    Need (-not $a.Launch -and -not $a.Page) "09:30 launch=$($a.Launch) page=$($a.Page)"
+    $a = ActS '2026-12-04 12:00' '2026-12-04 08:02' $true $true $true $true
+    Need ($a.Page -and $a.Kind -eq 'replug' -and -not $a.Launch) "12:00 page=$($a.Page) kind=$($a.Kind) launch=$($a.Launch)"
+    $a = ActS '2026-12-04 12:10' '2026-12-04 12:00' $false $false $true $false $true $true
+    Need ($a.Launch -and $a.Kind -eq 'key-inserted') "replug: launch=$($a.Launch) kind=$($a.Kind)"
+    $a = ActS '2026-12-04 06:10' $null $false $false $true $false $true $true
+    Need ($a.Launch -and $a.Kind -eq 'key-inserted') 'a replug in the quiet window must launch'
+}
+TC 'S3 under 30 min since the last auto-prompt: no launch, even on a checkpoint page' {
+    $a = ActS '2026-12-04 12:00' '2026-12-04 09:00' $false $true $false $false
+    Need ($a.Page -and $a.Kind -eq 'checkpoint' -and -not $a.Launch) "page=$($a.Page) launch=$($a.Launch)"
+    $a = ActS '2026-12-04 12:00' '2026-12-04 09:00' $false $true $false $true
+    Need ($a.Page -and $a.Launch) 'gap ok: checkpoint should launch'
+}
+TC 'S2 helper "no Security dialog" lines: HKT-stamped and after the first prompt only' {
+    $l = @('2026-12-04 08:00:30 HKT === helper started (elevated=True)',
+           '2026-12-04 08:01:31 HKT no Security dialog for this attempt within 60s -- nothing done')
+    Need (Test-HelperNoDialogSince ([datetime]'2026-12-04 08:00') $l) 'missed a fresh no-dialog line'
+    Need (-not (Test-HelperNoDialogSince ([datetime]'2026-12-04 08:05') $l)) 'counted a line before the prompt'
+    $est = @('2026-12-03 19:01:31 no Security dialog for this attempt within 60s -- nothing done')
+    Need (-not (Test-HelperNoDialogSince ([datetime]'2026-12-03 08:00') $est)) 'counted an old EST-stamped line'
+}
+TC 'S1-S3 replay Thu Dec 4: idle 0 all morning, 05:45 rejection -> 1 prompt + 2 pages (was 25 launch decisions), touch after a replug' {
+    # Mirrors the watchdog loop state: 20 s cycles, 30-min gap, await-replug after a no-dialog prompt.
+    $t = [datetime]'2026-12-04 05:46:40'; $paged = $null; $cool = 0; $auto = 0; $first = $null; $await = $false
+    $launch = 0; $pages = 0; $kinds = @(); $helper = @()
+    while ($t -lt [datetime]'2026-12-04 08:56') {
+        if ($cool -gt 0) { $cool-- }
+        if (-not $await -and $auto -gt 0 -and (Test-AwaitReplug $auto (Test-HelperNoDialogSince $first $helper))) {
+            $await = $true; $pages++; $kinds += 'replug-now'; $paged = $t
+        }
+        $a = ActS $t $paged ($cool -le 0) $true $await ($cool -le 0)
+        if ($a.Ack) { $paged = $t }
+        if ($a.Page) { $pages++; $kinds += $a.Kind; $paged = $t }
+        if ($a.Launch) {
+            $launch++; $cool = 90; $auto++; if ($null -eq $first) { $first = $t }
+            # the locked screen: the helper finds no dialog a minute later
+            $helper += ('{0} HKT no Security dialog for this attempt within 60s -- nothing done' -f $t.AddSeconds(61).ToString('yyyy-MM-dd HH:mm:ss'))
+        }
+        $t = $t.AddSeconds(20)
+    }
+    Need ($launch -eq 1) "$launch auto-prompts (expected 1, at 08:00)"
+    Need ($pages -eq 2) "$pages pages ($($kinds -join ',')) expected 2: down 08:00 + replug"
+    $a = ActS '2026-12-04 08:56' $paged $false $true $true $false $true $true
+    Need ($a.Launch -and $a.Kind -eq 'key-inserted') 'replug at 08:56 did not launch'
+    "1 prompt, pages: $($kinds -join ', '), replug launches"
+}
+TC 'S2 YubiKey arrival stamp readable (replug detection)' {
+    if (-not (Test-YubiKeyPresent)) { return 'key not plugged in -- skipped' }
+    $global:IbkrKeyArrivalOverride = $null
+    $a = Get-YubiKeyArrival
+    Need ($a -match '\|\d{4}-') "arrival stamp unreadable: '$a'"
+    $a
+}
+TC 'S1-S4 wired' {
+    $src = Get-Content (Join-Path $repo 'watchdog.ps1') -Raw
+    Need ($src -match 'Get-YubiKeyArrival') 'watchdog does not watch for a replug'
+    Need ($src -match 'Test-AwaitReplug') 'watchdog has no await-replug state'
+    Need ($src -match '\$promptGapCycles = 90') 'no 30-min prompt gap'
+    Need ($src -match '\$gwAwaitReplug \$gapOk') 'await/gap not passed to Get-GatewayDownAction'
+    $c = Get-Content (Join-Path $win 'ibkr-common.ps1') -Raw
+    Need ($c -notmatch 'someone is at the PC -- launching') 'S1: quiet-window present exception still there'
+    $h = Get-Content (Join-Path $win 'ibkr-passkey-helper.ps1') -Raw
+    Need ($h -match 'HH:mm:ss\} HKT \{1\}.*UtcNow\.AddHours\(8\)') 'S4: helper log not HKT'
 }
 $armed = [pscustomobject]@{ authHkt = '2026-12-01 21:49:25'; authCause = 'power-loss'; dueHkt = '2026-12-01 21:59:25'; status = 'due'; note = ''; sentHkt = ''; verdict = '' }
 function PD($now, $logged = $true, $present = $true, $busy = $false, $runs = 0, $hold = $false, $st = $armed) {
