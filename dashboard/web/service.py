@@ -22,6 +22,7 @@ from dashboard.web.board_scan import run_board_scan, InstrumentSignal, BoardScan
 from dashboard.web import board_scan
 from dashboard.core import shared_cache
 from dashboard.data.providers import get_ohlc
+from dashboard.data.providers import get_resolution_ohlc
 from dashboard.core import store
 from dashboard.core import paper
 from dashboard.core import journal
@@ -1236,15 +1237,16 @@ def refresh_cheap() -> None:
             _executed_ids = broker.executed_ids()
         except Exception:                          # noqa: BLE001 -- best-effort tag, never block resolution
             _executed_ids = None
-        n = paper.resolve_open(lambda inst: get_ohlc(inst, period="1y", interval="1d"),
-                               executed_ids=_executed_ids)
+        # C1 (RETRO_2FA_TRADES_2026-12-17 §9): get_resolution_ohlc = the same 1y daily bars;
+        # with RESOLVE_SANE_BARS=1 only completed days, implausible highs / lows pulled back.
+        n = paper.resolve_open(get_resolution_ohlc, executed_ids=_executed_ids)
         STATE["paper_resolved"] = n
         if n:
             log.info("resolved %d paper trade(s) this refresh", n)
         # F3 shadow ledger (2026-11-21): resolve approved + blocked signals' shadow rows with the
         # same resolver (at most hourly; never blocks the cycle).
         from dashboard.core import shadow as _shadow
-        _shadow.resolve_open(lambda inst: get_ohlc(inst, period="1y", interval="1d"))
+        _shadow.resolve_open(get_resolution_ohlc)
     except Exception as e:
         STATE["paper_resolved"] = f"resolve error: {e}"
         log.exception("paper resolution error: %s", e)

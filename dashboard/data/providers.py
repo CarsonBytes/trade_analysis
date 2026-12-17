@@ -210,3 +210,84 @@ def get_ohlc(inst: Instrument, period: str = "90d", interval: str = "1h") -> pd.
         return out.dropna().astype(float)
     except Exception:
         return None
+
+
+# ---- C1: sane daily bars for bar-based trade resolution (RETRO_2FA_TRADES_2026-12-17 §9) -----
+# WHY: the outcome of a never-funded signal (and of every shadow-ledger row) is decided from
+# yfinance DAILY highs and lows. Two faults in that data for the London lines, measured 2026-12-17:
+#   1. Yahoo serves a bar for the CURRENT day before the exchange has traded, and that bar has
+#      carried a low at or below the stop. PAPER #159 CSPX and #161 EIMI were "stopped out" at
+#      06:50 / 06:58 UTC, before the 07:00 UTC London open, on a bar labelled that same day; the
+#      corrected bars show the stops were first reached 8 and 13 days later. LIVE #61 CSPX and
+#      #62 EIMI were stopped out on lows that never happened at all.
+#   2. Bad highs that stay in the history: CSPX.L has 48 daily highs in one year more than 3%
+#      above the bar's own open and close (SPY: 0), EIMI.L 13. One of those reaching a take-profit
+#      would book a win that never happened.
+# FIX (RESOLVE_SANE_BARS=1): resolve on COMPLETED days only (the bar's exchange has closed, plus
+# a grace), and pull a high / low that is implausibly far outside the bar's own open-close range
+# back to that range. "Implausibly far" = more than max(3%, 6x the median absolute daily
+# close-to-close move of the previous 60 bars). Calibrated on one year of daily bars: 0 bars
+# touched on all 12 US lines (and SPY, SLV, GLD, XLK); 48 CSPX, 13 EIMI, 1 each IGLN, ISLN, IHYA.
+# Default OFF: PAPER first (docker-compose.yml sets it); LIVE needs the user's go-ahead.
+RESOLVE_GRACE_MIN = 30      # minutes after the session close before a daily bar counts as final
+WICK_FLOOR = 0.03           # a wick up to 3% beyond the body is never touched
+WICK_MULT = 6.0             # ... nor one within 6x the instrument's median daily move
+WICK_LOOKBACK = 60
+
+
+def resolve_sane_bars() -> bool:
+    return os.environ.get("RESOLVE_SANE_BARS", "0").lower() in ("1", "true", "yes")
+
+
+def day_close_utc(bar_ts, exchange: str = "") -> pd.Timestamp:
+    """PURE: UTC time at which the DAILY bar labelled `bar_ts` is complete -- that calendar day's
+    regular close on its exchange (same table as the weekly close). A half-day or a holiday only
+    makes it wait longer, never release early."""
+    tzname, hh, mm = _WEEK_CLOSE.get(exchange or "", _WEEK_CLOSE[""])
+    ts = pd.Timestamp(bar_ts)
+    day = (ts.tz_localize(None) if ts.tzinfo is not None else ts).normalize()
+    return (day + pd.Timedelta(hours=hh, minutes=mm)).tz_localize(tzname).tz_convert("UTC")
+
+
+def sane_daily_bars(ohlc: pd.DataFrame | None, now=None, exchange: str = "") -> pd.DataFrame | None:
+    """PURE: `ohlc` (daily open/high/low/close) with (1) any trailing bar whose day has not
+    closed on its exchange at `now` (+ RESOLVE_GRACE_MIN) removed, and (2) implausible highs and
+    lows pulled back to the bar's own open-close range. Opens and closes are never changed."""
+    if ohlc is None or len(ohlc) == 0:
+        return ohlc
+    now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    if now.tzinfo is None:
+        now = now.tz_localize("UTC")
+    grace = pd.Timedelta(minutes=RESOLVE_GRACE_MIN)
+    keep = len(ohlc)
+    while keep > 0 and day_close_utc(ohlc.index[keep - 1], exchange) + grace > now:
+        keep -= 1
+    df = ohlc.iloc[:keep].copy()
+    if len(df) == 0:
+        return df
+    top = df[["open", "close"]].max(axis=1)
+    bot = df[["open", "close"]].min(axis=1)
+    # the instrument's own typical daily move, from the bars BEFORE each bar
+    med = (df["close"].pct_change().abs()
+           .rolling(WICK_LOOKBACK, min_periods=10).median().shift(1).bfill().fillna(0.0))
+    thr = (WICK_MULT * med).clip(lower=WICK_FLOOR)
+    bad_hi = (df["high"] > top * (1 + thr)) | (df["high"] < top) | ~(df["high"] > 0)
+    bad_lo = (df["low"] < bot * (1 - thr)) | (df["low"] > bot) | ~(df["low"] > 0)
+    if bad_hi.any():
+        df.loc[bad_hi, "high"] = top[bad_hi]
+    if bad_lo.any():
+        df.loc[bad_lo, "low"] = bot[bad_lo]
+    return df
+
+
+def get_resolution_ohlc(inst: Instrument) -> pd.DataFrame | None:
+    """Daily bars for RESOLVING open trades and shadow rows (1 year covers the multi-week
+    horizon). With RESOLVE_SANE_BARS=1 under BROKER=ib (yfinance bars) they pass through
+    sane_daily_bars(); otherwise exactly get_ohlc(inst, "1y", "1d"), as before."""
+    df = get_ohlc(inst, period="1y", interval="1d")
+    if df is None or _broker() != "ib" or not resolve_sane_bars():
+        return df
+    try:
+        return sane_daily_bars(df, exchange=getattr(inst, "ib_exchange", "") or "")
+    except Exception:                              # noqa: BLE001 -- never block resolution on the filter
+        return df

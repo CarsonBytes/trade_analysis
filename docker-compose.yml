@@ -32,6 +32,11 @@ services:
       # T-bill shield (IB01, USD on LSEETF; no US withholding). The sweep sells any legacy SGOV
       # first, then re-parks in IB01. LIVE switched too on 2026-11-26 after this ran clean.
       - CASH_SHIELD_SYMBOL=IB01
+      # C1 (RETRO_2FA_TRADES_2026-12-17 §9, 2026-12-17): PAPER first. Outcomes of never-funded
+      # signals and shadow rows are decided from COMPLETED daily bars only, and implausible
+      # highs / lows (CSPX.L: 48 bad highs a year) are ignored. LIVE: add this line to
+      # docker-compose.live.yml only on the user's go-ahead.
+      - RESOLVE_SANE_BARS=1
       # Absolute path -> pathlib's `parents[1] / DASH_DB_NAME` resolves to exactly this,
       # discarding the base (standard pathlib join-with-absolute-path behavior). Keeps this
       # deployment's data in the container's own volume, never anywhere near the native
