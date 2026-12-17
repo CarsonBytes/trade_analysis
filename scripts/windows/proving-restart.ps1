@@ -21,7 +21,13 @@
 #
 # Exactly one instance (named mutex). Log: C:\IBC-Live\Logs\proving-restart.log (HKT).
 #   -DryRun   decide and log, never send RESTART
-param([switch]$DryRun)
+#   -Arm      ON REQUEST: arm one proving restart for the latest full login, then run it
+#
+# OFF BY DEFAULT since 2026-12-17 (RETRO_2FA_TRADES_2026-12-17 A2): the "first restart" premise
+# above was wrong (the token is tied to the network adapter the gateway saw at login), and the
+# Dec 11 22:00 proving restart cost a US session. Nothing arms it automatically unless
+# weekly-touch.json has "provingRestart": true. A state armed some other way is skipped here.
+param([switch]$DryRun, [switch]$Arm)
 $LogFile = 'C:\IBC-Live\Logs\proving-restart.log'
 . 'D:\quant\scripts\windows\ibkr-common.ps1'
 . 'D:\quant\scripts\windows\ib-api-handshake.ps1'
@@ -55,8 +61,17 @@ function Finish($st, [string]$verdict, [string]$note) {
     exit 0
 }
 
+if ($Arm) {
+    $fa = @(Read-TouchLedger | Where-Object { $_.kind -eq 'full-auth' }) | Select-Object -Last 1
+    $a = $null; if ($fa) { $a = Request-ProvingRestart @($fa) (Get-HktNow) -Force }
+    if (-not $a) { Log 'ON REQUEST (-Arm): no full login in the ledger -- nothing to prove'; exit 1 }
+    Log "ON REQUEST (-Arm): armed for the full login at $($a.authHkt) HKT"
+}
 $st = Read-ProvingState
 if (-not $st -or $st.status -ne 'due') { Log "nothing armed (status=$($st.status)) -- exit"; exit 0 }
+if (-not $st.forced -and -not (Test-ProvingEnabled)) {
+    Finish $st 'skipped' 'proving restart is switched off (RETRO_2FA_TRADES_2026-12-17 A2) -- on request: proving-restart.ps1 -Arm'
+}
 Log "=== proving restart for the full login at $($st.authHkt) HKT (cause=$($st.authCause)); due $($st.dueHkt) HKT$(if ($DryRun) { ' [DRY RUN]' })"
 
 # ---- wait for a safe moment ---------------------------------------------------------------

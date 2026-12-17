@@ -5,6 +5,38 @@ Last updated 2026-10-17.
 
 ---
 
+### 🧮 2026-12-17 (late): outcome check uses completed, sane daily bars. On PAPER only (C1)
+
+- **Why:** 5 never-funded CSPX / EIMI signals were recorded as stopped out on days the stop was not
+  touched (two never were). The PAPER log shows two of them resolved before the London open on a bar
+  labelled that day. Details: `RETRO_2FA_TRADES_2026-12-17.md` §9.
+- **What:** `providers.get_resolution_ohlc` (completed days only; implausible highs / lows pulled back),
+  used by `paper.resolve_open` and `shadow.resolve_open`. Switch `RESOLVE_SANE_BARS=1`, in
+  `docker-compose.yml` only. **LIVE not deployed and not switched on** (needs the user's go-ahead: add the
+  env line to `docker-compose.live.yml`, then `wsl2-docker-deploy-live.sh`).
+- **State:** PAPER dashboard rebuilt 22:43 HKT (dashboard only, gateway untouched), 154 files verified,
+  filter checked in the container. Not committed. `/home/cap/quant` now holds this tree, so a LIVE rebuild
+  would ship the code with the switch off.
+- **Open:** C2 correct the 5 rows; C3 repair the backtest highs and rebuild `confidence_model`; C4 capture
+  Yahoo's London bar before the open.
+
+### 🔑 2026-12-17: why 2FA was frequent: the VPN changes the adapter the token is tied to (`RETRO_2FA_TRADES_2026-12-17.md`)
+
+- **Root cause:** IBKR ties the gateway's restart token to the MAC of the adapter its connection to IBKR
+  leaves through (`launcher.log`: `MACNetworkInfo created <..|MAC|local IP>`). OpenVPN on = TAP adapter, off
+  = Wi-Fi. Of 27 restarts since Nov 23: 17/17 on the login's adapter accepted, 10/10 on another rejected.
+  The "first restart after a login" theory (Dec 3) was a side effect of the reboot race and is withdrawn.
+- **Built (A1 + A2):**
+  - the proving restart is OFF (`provingRestart` in `weekly-touch.json`; on request `proving-restart.ps1 -Arm`);
+  - adapter guard: the logon autostart waits up to 3 min for the VPN; the watchdog pushes once when the
+    route to IBKR has been off the login's adapter for 10 min (not 23:00–08:00); the ledger carries
+    `adapter`, `loginAdapter`, `adapterMismatch`, and `adapter-mismatch` / `adapter-end` lines.
+- **Tests and watchdog:** `test-weekly2fa.ps1` 100/100; the watchdog restarted via Task Scheduler (21:29).
+- **Rule for the user until A4:** keep the VPN in the same state from login to the 05:45 restart.
+- **Still open:** A3/A4 (route IBKR around the VPN, then test once), A5 (Windows Insider restarts), the
+  trade-side items B1–B7 and decisions D2–D6 in the retro. Not verified on a real event yet: the push and
+  the boot wait.
+
 ### 🔑 2026-12-04: re-login loop fixed: locked PC = nobody there, replug to log in (`RETRO_RELOGIN_2026-12-04.md`)
 
 - **What happened:** Dec 4 05:45 token rejected (first restart after a full login, 8/8). Then 25 watchdog

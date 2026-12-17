@@ -153,6 +153,12 @@ if ($parent -and $parent -notmatch 'ROOT_HUB') {
 # Watchdog re-prompts do not page (F3: the watchdog pages once per incident + checkpoints).
 if (-not (Test-LaunchBudget)) { Done 4 'launch budget exhausted (3 IBC launches in 30 min) -- not launching, IBKR throttles repeated logins; will retry later' -Page:($Reason -ne 'watchdog') }
 
+# A1 adapter guard: name the adapter this login's restart token will be tied to.
+try {
+    $ra = Get-RouteAdapter; $ast = Read-AdapterState
+    Log ("adapter guard: this login will be tied to {0}{1}" -f $(if ($ra.Mac) { Format-Adapter $ra.Mac } else { 'unknown (no route to IBKR)' }),
+        $(if ($ast -and $ast.usualMac) { "; usual (last accepted restart): $(Format-Adapter $ast.usualMac)" } else { '' }))
+} catch { }
 Archive-IbcLogs 'login' | Out-Null
 Register-IbcLaunch "login:$Reason"
 Log "launching IBC-Live (IBC fills the stored credentials itself)"

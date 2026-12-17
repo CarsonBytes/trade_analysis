@@ -257,7 +257,14 @@ function Get-WeeklyConfig {
         reportDay = 'Monday'; reportTime = '09:00'
         # RETRO_2FA_2026-11-24 F3/F4: gateway-down pages -- one per incident, re-page only at
         # these HKT checkpoints; no prompt and no page inside the quiet window (US market shut).
-        quietStart = '05:00'; quietEnd = '08:00'; repageAt = '08:00,12:00,18:00,21:30' }
+        quietStart = '05:00'; quietEnd = '08:00'; repageAt = '08:00,12:00,18:00,21:30'
+        # RETRO_2FA_TRADES_2026-12-17 A2: the proving restart is OFF unless this is true.
+        provingRestart = $false
+        # A1 adapter guard: warn after adapterWarnMin minutes on another adapter than the login's
+        # (never inside adapterQuietStart..End); after a reboot wait up to bootVpnWaitSec for the VPN.
+        adapterWarnMin = 10; adapterQuietStart = '23:00'; adapterQuietEnd = '08:00'; bootVpnWaitSec = 180
+        vpnAdapterPattern = 'TAP-Windows|OpenVPN|WireGuard|Wintun|Surfshark|VPN'
+        vpnClientPattern = '^(OpenVPNConnect|openvpn-gui|Surfshark|wireguard)$' }
     if (Test-Path $script:WeeklyCfg) {
         try {
             $j = Get-Content $script:WeeklyCfg -Raw | ConvertFrom-Json
@@ -460,6 +467,12 @@ function Test-UserPresent([int]$MaxIdleSec = 120) {
 }
 
 # ---------------------------------------------------------------- proving restart (R1)
+# OFF since 2026-12-17 (RETRO_2FA_TRADES_2026-12-17 A2). The premise below was wrong: a restart
+# token is rejected when the network adapter differs from the login's (VPN on/off), not because
+# it is the first restart. A proving restart cannot repair that, and on Fri Dec 11 22:00 it ended
+# a working session 30 min before the US open. The code stays; it runs only on request
+# (proving-restart.ps1 -Arm) or with weekly-touch.json "provingRestart": true.
+#
 # IBKR_2FA_FLOOR_SPEC §2.3. Every IBKR-side token rejection on record hit the FIRST daily restart
 # after a full login; a token that survived one restart always lasted to Sunday. So after every
 # full login, while the human who just touched is still at the PC, restart the gateway once
@@ -493,13 +506,18 @@ function Test-UsRth([datetime]$T) {
 }
 # Called with Update-TouchLedger's new entries: a fresh full auth (< 6 h old) arms one proving
 # restart. Returns the armed state or $null.
-function Request-ProvingRestart($Entries, [datetime]$Now = (Get-HktNow)) {
+function Test-ProvingEnabled($Cfg = (Get-WeeklyConfig)) { return ("$($Cfg.provingRestart)" -in 'True', '1') }
+# -Force = on request: arms whatever the config says and however old the login is (due now).
+function Request-ProvingRestart($Entries, [datetime]$Now = (Get-HktNow), [switch]$Force, $Cfg = (Get-WeeklyConfig)) {
+    if (-not $Force -and -not (Test-ProvingEnabled $Cfg)) { return $null }
     $fa = @($Entries | Where-Object { $_.kind -eq 'full-auth' }) | Select-Object -Last 1
     if (-not $fa) { return $null }
     $ts = [datetime]::ParseExact($fa.hkt.Substring(0, 19), 'yyyy-MM-dd HH:mm:ss', $null)
-    if (($Now - $ts).TotalHours -gt 6) { return $null }
+    if (-not $Force -and ($Now - $ts).TotalHours -gt 6) { return $null }
+    $due = $ts.AddMinutes($script:ProvingDelayMin)
+    if ($Force -and $due -lt $Now) { $due = $Now }
     $st = [pscustomobject]@{ authHkt = $ts.ToString('yyyy-MM-dd HH:mm:ss'); authCause = "$($fa.cause)"
-        dueHkt = $ts.AddMinutes($script:ProvingDelayMin).ToString('yyyy-MM-dd HH:mm:ss'); status = 'due'
+        dueHkt = $due.ToString('yyyy-MM-dd HH:mm:ss'); status = 'due'; forced = [bool]$Force
         note = ''; sentHkt = ''; verdict = '' }
     try { Save-ProvingState $st } catch { }
     return $st
@@ -529,6 +547,221 @@ function Get-ProvingDecision([datetime]$Now, $State, [bool]$LoggedIn, [bool]$Pre
     if ($Busy) { $d.Action = 'wait'; $d.Note = 'a login run or IBC start is in progress -- waiting'; return $d }
     if (-not $Present) { $d.Action = 'wait'; $d.Note = 'nobody at the PC (no input for 10+ min) -- waiting so a rejection can be touched at once'; return $d }
     $d.Action = 'run'; $d.Note = 'running the proving restart'
+    return $d
+}
+
+# ---------------------------------------------------------------- adapter guard (A1)
+# RETRO_2FA_TRADES_2026-12-17 §2 / §5 A1. IBKR ties the restart token to the MAC of the network
+# adapter the gateway's own connection to IBKR leaves through. launcher.log shows it at every start:
+#   Updating machine info [connectionAddress=/10.8.0.6]...
+#   MACNetworkInfo created <77c3ae94|00:FF:0F:2A:DD:62|10.8.0.6>.            (every start)
+#   Converting SOFT token to TST [..prefix=77c3ae94|00:FF:0F:2A:DD:62TST]    (full login)
+#   Converting TST token to SOFT [..prefix=77c3ae94|00:FF:0F:2A:DD:62ST]     (restart accepted)
+# With the OpenVPN tunnel up that adapter is the TAP adapter, otherwise Wi-Fi. Of 27 restarts
+# Nov 23 -> Dec 17: 17/17 on the login's adapter were accepted, 10/10 on another were rejected.
+# The guard (1) records the adapter of every login and restart, (2) waits for the VPN after a
+# reboot before the gateway starts, (3) warns once when the route to IBKR has left the login's
+# adapter for adapterWarnMin minutes, (4) writes it all to the touch ledger.
+$script:AdapterState = 'C:\IBC-Live\Logs\adapter-guard.state.json'
+$script:PeerIpCache = ''
+$script:PeerIpAt = [datetime]::MinValue
+function ConvertTo-MacKey([string]$Mac) {
+    $h = ("$Mac" -replace '[^0-9A-Fa-f]', '').ToUpper()
+    if ($h.Length -ne 12) { return '' }
+    return (@(0, 2, 4, 6, 8, 10 | ForEach-Object { $h.Substring($_, 2) }) -join ':')
+}
+# Mac, Name, Desc, IfIndex, Up for every adapter Windows knows. Tests: $global:IbkrAdapterTableOverride.
+function Get-AdapterTable {
+    if ($null -ne $global:IbkrAdapterTableOverride) { return @($global:IbkrAdapterTableOverride) }
+    @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress } | ForEach-Object {
+        [pscustomobject]@{ Mac = (ConvertTo-MacKey $_.MacAddress); Name = $_.Name; Desc = $_.InterfaceDescription; IfIndex = [int]$_.ifIndex; Up = ($_.Status -eq 'Up') } })
+}
+# 'VPN' | 'Wi-Fi' | 'Ethernet' | 'other' | 'unknown' (ASCII only: it goes into pushes).
+function Get-AdapterLabel([string]$Mac, $Table = (Get-AdapterTable), $Cfg = (Get-WeeklyConfig)) {
+    $k = ConvertTo-MacKey $Mac
+    if (-not $k) { return 'unknown' }
+    $a = @($Table | Where-Object { $_.Mac -eq $k }) | Select-Object -First 1
+    if (-not $a) { return 'other' }
+    if ($a.Desc -match "$($Cfg.vpnAdapterPattern)") { return 'VPN' }
+    if ($a.Desc -match 'Hyper-V|Virtual|Loopback') { return 'other' }
+    if ($a.Desc -match 'Wi-?Fi|Wireless|WLAN|802\.11') { return 'Wi-Fi' }
+    if ($a.Desc -match 'Ethernet|GbE|Gigabit|PCIe') { return 'Ethernet' }
+    return 'other'
+}
+function Format-Adapter([string]$Mac, $Table = (Get-AdapterTable), $Cfg = (Get-WeeklyConfig)) {
+    $k = ConvertTo-MacKey $Mac
+    if (-not $k) { return 'unknown' }
+    return ('{0} ({1})' -f (Get-AdapterLabel $k $Table $Cfg), $k)
+}
+# What the gateway itself reported. Kind: start (every start) | login (new token) | restart-ok.
+function Get-LauncherAdapterEvents([string[]]$Lines) {
+    $out = @()
+    foreach ($l in $Lines) {
+        if ($l -notmatch 'MACNetworkInfo created|Converting (SOFT|TST) token') { continue }
+        $ts = ConvertFrom-IbcStamp $l
+        if (-not $ts) { continue }
+        if ($l -match 'MACNetworkInfo created <[^|>]*\|([0-9A-Fa-f:]{17})\|([^>]*)>') {
+            $out += [pscustomobject]@{ Ts = $ts; Kind = 'start'; Mac = (ConvertTo-MacKey $Matches[1]); Ip = $Matches[2] }
+        } elseif ($l -match 'Converting SOFT token to TST \[.*\|([0-9A-Fa-f:]{17})TST\]') {
+            $out += [pscustomobject]@{ Ts = $ts; Kind = 'login'; Mac = (ConvertTo-MacKey $Matches[1]); Ip = '' }
+        } elseif ($l -match 'Converting TST token to SOFT \[.*\|([0-9A-Fa-f:]{17})ST\]') {
+            $out += [pscustomobject]@{ Ts = $ts; Kind = 'restart-ok'; Mac = (ConvertTo-MacKey $Matches[1]); Ip = '' }
+        }
+    }
+    return $out
+}
+# State: tokenMac/tokenHkt/tokenKind = the adapter the CURRENT restart token is tied to (last full
+# login or accepted restart); prevToken* = the one before; usualMac/usualHkt = adapter of the last
+# ACCEPTED restart (what this PC normally runs on at 05:45).
+function Read-AdapterState {
+    if (Test-Path $script:AdapterState) { try { return (Get-Content $script:AdapterState -Raw | ConvertFrom-Json) } catch { } }
+    return $null
+}
+function Update-AdapterState([string[]]$LauncherLines) {
+    $st = Read-AdapterState
+    if ($null -eq $LauncherLines) {
+        if ($st) { $LauncherLines = @(Get-Content $script:LauncherLog -ErrorAction SilentlyContinue) }
+        else {
+            # first run: seed from the gateway's dated logs too (launcher.yyyymmdd.log)
+            $LauncherLines = @(Get-ChildItem (Split-Path $script:LauncherLog) -Filter 'launcher*.log' -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime | ForEach-Object { Get-Content $_.FullName -ErrorAction SilentlyContinue })
+        }
+    }
+    $s = [ordered]@{ tokenMac = ''; tokenHkt = ''; tokenKind = ''; prevTokenMac = ''; prevTokenHkt = ''; usualMac = ''; usualHkt = '' }
+    if ($st) { foreach ($k in @($s.Keys)) { if ($null -ne $st.$k) { $s[$k] = "$($st.$k)" } } }
+    $changed = $false
+    foreach ($ev in @(Get-LauncherAdapterEvents $LauncherLines | Where-Object { $_.Kind -ne 'start' -and $_.Mac } | Sort-Object Ts)) {
+        $hk = $ev.Ts.ToString('yyyy-MM-dd HH:mm:ss')
+        if ($hk -le $s.tokenHkt) { continue }
+        if ($s.tokenMac) { $s.prevTokenMac = $s.tokenMac; $s.prevTokenHkt = $s.tokenHkt }
+        $s.tokenMac = $ev.Mac; $s.tokenHkt = $hk; $s.tokenKind = $ev.Kind
+        if ($ev.Kind -eq 'restart-ok') { $s.usualMac = $ev.Mac; $s.usualHkt = $hk }
+        $changed = $true
+    }
+    if ($changed) { try { $s | ConvertTo-Json | Set-Content -Path $script:AdapterState -Encoding UTF8 } catch { } }
+    return [pscustomobject]$s
+}
+# The adapter a restart token was tied to at time $T (the last login / accepted restart before it).
+function Get-TokenAdapterAt([datetime]$T, $Events, $State = (Read-AdapterState)) {
+    $e = @($Events | Where-Object { $_.Kind -ne 'start' -and $_.Mac -and $_.Ts -lt $T } | Sort-Object Ts) | Select-Object -Last 1
+    if ($e) { return $e.Mac }
+    if ($State) {
+        $hk = $T.ToString('yyyy-MM-dd HH:mm:ss')
+        if ($State.tokenHkt -and "$($State.tokenHkt)" -lt $hk) { return "$($State.tokenMac)" }
+        if ($State.prevTokenHkt -and "$($State.prevTokenHkt)" -lt $hk) { return "$($State.prevTokenMac)" }
+    }
+    return ''
+}
+function Get-IbkrPeerHost {
+    $m = Select-String -Path 'C:\Jts-Live\jts.ini' -Pattern '^Peer=([^:\s]+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($m) { return $m.Matches[0].Groups[1].Value }
+    return 'hdc1.ibllc.com'
+}
+# The adapter Windows would route a connection to IBKR's login server through RIGHT NOW -- the one
+# the gateway would report if it (re)started this minute. Mac = '' when there is no route / no
+# answer. The server's address is looked up at most every 6 h. Tests: $global:IbkrRouteAdapterOverride.
+function Get-RouteAdapter {
+    if ($null -ne $global:IbkrRouteAdapterOverride) { return $global:IbkrRouteAdapterOverride }
+    $r = [pscustomobject]@{ Mac = ''; Ip = ''; IfIndex = -1; Peer = '' }
+    try {
+        if (-not $script:PeerIpCache -or ([DateTime]::UtcNow - $script:PeerIpAt).TotalHours -ge 6) {
+            try {
+                $ip = [System.Net.Dns]::GetHostAddresses((Get-IbkrPeerHost)) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
+                if ($ip) { $script:PeerIpCache = $ip.IPAddressToString; $script:PeerIpAt = [DateTime]::UtcNow }
+            } catch { }
+        }
+        if (-not $script:PeerIpCache) { return $r }
+        $r.Peer = $script:PeerIpCache
+        $f = @(Find-NetRoute -RemoteIPAddress $script:PeerIpCache -ErrorAction Stop)
+        $a = $f | Where-Object { $_.PSObject.Properties['IPAddress'] -and $_.IPAddress } | Select-Object -First 1
+        if (-not $a) { return $r }
+        $r.Ip = "$($a.IPAddress)"; $r.IfIndex = [int]$a.InterfaceIndex
+        $ad = @(Get-AdapterTable | Where-Object { $_.IfIndex -eq $r.IfIndex }) | Select-Object -First 1
+        if ($ad) { $r.Mac = $ad.Mac }
+    } catch { }
+    return $r
+}
+function Test-AdapterQuiet([datetime]$Now = (Get-HktNow), $Cfg = (Get-WeeklyConfig)) {
+    $m = $Now.Hour * 60 + $Now.Minute
+    $s = ConvertTo-DayMinutes $Cfg.adapterQuietStart; $e = ConvertTo-DayMinutes $Cfg.adapterQuietEnd
+    if ($s -eq $e) { return $false }
+    if ($s -lt $e) { return ($m -ge $s -and $m -lt $e) }
+    return ($m -ge $s -or $m -lt $e)
+}
+# Pure decision for one look by the watchdog while the gateway is logged in.
+#   TokenMac  adapter the restart token is tied to      NowMac  adapter the route to IBKR uses now
+#   Inc       this incident so far: Since, Recorded, Pushed, LastPushAt (all may be $null/$false)
+# State: unknown (no reading: change nothing) | ok | mismatch.  Record = write the ledger line now;
+# Push = send the one warning now; Restored = a recorded incident just ended.
+function Get-AdapterGuardAction([datetime]$Now, [string]$TokenMac, [string]$NowMac, $Inc, $Cfg = (Get-WeeklyConfig), [bool]$InHold = $false) {
+    $d = [pscustomobject]@{ State = 'unknown'; Since = $Inc.Since; Minutes = 0; Record = $false; Push = $false; Restored = $false }
+    $t = ConvertTo-MacKey $TokenMac; $n = ConvertTo-MacKey $NowMac
+    if (-not $t -or -not $n) { return $d }
+    if ($d.Since) { $d.Minutes = [int][math]::Floor(($Now - [datetime]$d.Since).TotalMinutes) }
+    if ($t -eq $n) {
+        $d.State = 'ok'
+        if ($d.Since) { $d.Restored = [bool]$Inc.Recorded; $d.Since = $null }
+        return $d
+    }
+    $d.State = 'mismatch'
+    if (-not $d.Since) { $d.Since = $Now; $d.Minutes = 0 }
+    if ($d.Minutes -ge [int]$Cfg.adapterWarnMin) {
+        if (-not $Inc.Recorded) { $d.Record = $true }
+        $gap = (-not $Inc.LastPushAt) -or (($Now - [datetime]$Inc.LastPushAt).TotalHours -ge 3)
+        if (-not $Inc.Pushed -and -not $InHold -and $gap -and -not (Test-AdapterQuiet $Now $Cfg)) { $d.Push = $true }
+    }
+    return $d
+}
+# The warning text. $ArMin = AutoRestartTime in minutes after midnight (-1 unknown).
+function Get-AdapterMismatchText([string]$TokenLabel, [string]$NowLabel, [string]$TokenHkt, [int]$ArMin = -1) {
+    $at = if ($ArMin -ge 0) { '{0:00}:{1:00}' -f [math]::Floor($ArMin / 60), ($ArMin % 60) } else { 'next daily' }
+    $when = if ($TokenHkt) { " (login $TokenHkt HKT)" } else { '' }
+    if ($TokenLabel -eq 'VPN' -and $NowLabel -ne 'VPN') {
+        return "LIVE gateway: the VPN is OFF, but the gateway logged in with it ON$when. The $at restart will need a YubiKey touch unless the VPN is back on before then."
+    }
+    if ($NowLabel -eq 'VPN' -and $TokenLabel -ne 'VPN') {
+        return "LIVE gateway: the VPN is ON, but the gateway logged in with it OFF$when. The $at restart will need a YubiKey touch unless the VPN is off again at that time."
+    }
+    return "LIVE gateway: the network changed from $TokenLabel to $NowLabel since the login$when. The $at restart will need a YubiKey touch unless it is back on $TokenLabel before then."
+}
+# An incident left open in the ledger (the watchdog restarted in the middle of one).
+function Get-AdapterIncidentFromLedger($Ledger = (Read-TouchLedger)) {
+    $inc = @{ Since = $null; Recorded = $false; Pushed = $false; LastPushAt = $null }
+    $rows = @($Ledger | Where-Object { $_.kind -in 'adapter-mismatch', 'adapter-end' })
+    $lastPush = @($rows | Where-Object { $_.kind -eq 'adapter-mismatch' -and $_.pushed }) | Select-Object -Last 1
+    if ($lastPush) { try { $inc.LastPushAt = [datetime]::ParseExact($lastPush.hkt.Substring(0, 19), 'yyyy-MM-dd HH:mm:ss', $null) } catch { } }
+    $last = $rows | Select-Object -Last 1
+    if ($last -and $last.kind -eq 'adapter-mismatch' -and $last.sinceHkt) {
+        try {
+            $inc.Since = [datetime]::ParseExact("$($last.sinceHkt)".Substring(0, 19), 'yyyy-MM-dd HH:mm:ss', $null)
+            $inc.Recorded = $true
+            $inc.Pushed = [bool](@($rows | Where-Object { $_.kind -eq 'adapter-mismatch' -and $_.sinceHkt -eq $last.sinceHkt -and $_.pushed }).Count)
+        } catch { }
+    }
+    return $inc
+}
+function Test-VpnClientRunning($Cfg = (Get-WeeklyConfig)) {
+    if ($null -ne $global:IbkrVpnClientOverride) { return [bool]$global:IbkrVpnClientOverride }
+    return [bool](Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match "$($Cfg.vpnClientPattern)" } | Select-Object -First 1)
+}
+# Pure decision for the logon autostart (the reboot race: the gateway used to start ~60 s before
+# OpenVPN Connect connected, so every reboot login was tied to Wi-Fi and its first restart failed).
+#   RouteLabel  label of the adapter the route to IBKR uses now ('' / unknown = no network yet)
+#   UsualLabel  label of the adapter of the last accepted restart ('' = not known)
+function Get-BootVpnWait([int]$ElapsedSec, [string]$RouteLabel, [bool]$ClientRunning, [string]$UsualLabel, [int]$MaxSec = 180) {
+    $d = [pscustomobject]@{ Go = $true; Note = '' }
+    if ($MaxSec -le 0) { $d.Note = 'not waiting for the VPN (bootVpnWaitSec = 0)'; return $d }
+    if ($RouteLabel -eq 'VPN') { $d.Note = "the VPN is up (${ElapsedSec}s)"; return $d }
+    $net = ($RouteLabel -and $RouteLabel -ne 'unknown')
+    $max = $MaxSec
+    if ($UsualLabel -and $UsualLabel -notin 'VPN', 'unknown') { $max = [math]::Min($MaxSec, 90) }
+    if ($net -and -not $ClientRunning -and $ElapsedSec -ge 45) { $d.Note = "no VPN client is running after ${ElapsedSec}s -- logging in on $RouteLabel"; return $d }
+    if ($ElapsedSec -ge $max) {
+        $d.Note = "the VPN did not come up within ${max}s -- logging in on $(if ($net) { $RouteLabel } else { 'whatever network appears' }); the watchdog warns if the adapter changes later"
+        return $d
+    }
+    $d.Go = $false
+    $d.Note = "waiting for the VPN (up to ${max}s; now: $(if ($net) { $RouteLabel } else { 'no route to IBKR' }))"
     return $d
 }
 
@@ -604,6 +837,7 @@ function Update-TouchLedger([string[]]$IbcLines, [string[]]$LauncherLines) {
     $have = @{}; $ledger = Read-TouchLedger
     foreach ($e in $ledger) { $have[$e.id] = $true }
     $new = @()
+    $adEv = @(); try { $adEv = @(Get-LauncherAdapterEvents $LauncherLines) } catch { }
     foreach ($ev in (Get-IbcAuthEvents $IbcLines)) {
         $id = '{0}:{1}' -f $ev.Kind, $ev.Ts.ToString('yyyyMMddTHHmmss')
         if ($have[$id]) { continue }
@@ -618,6 +852,12 @@ function Update-TouchLedger([string[]]$IbcLines, [string[]]$LauncherLines) {
             $e.week = $w.GoverningBoundary.ToString('yyyy-MM-dd')
             $dow = [int]$ev.Ts.DayOfWeek; $hm = $ev.Ts.Hour * 60 + $ev.Ts.Minute
             $e.rth = ($dow -ge 1 -and $dow -le 5 -and $hm -ge 22 * 60 + 30) -or ($dow -ge 2 -and $dow -le 6 -and $hm -lt 5 * 60)
+            # A1: the adapter this login's token is tied to, as the gateway reported it
+            try {
+                $lg = @($adEv | Where-Object { $_.Kind -eq 'login' -and [math]::Abs(($_.Ts - $ev.Ts).TotalMinutes) -le 5 }) | Select-Object -Last 1
+                if (-not $lg) { $lg = @($adEv | Where-Object { $_.Kind -eq 'start' -and $_.Ts -le $ev.Ts -and ($ev.Ts - $_.Ts).TotalMinutes -le 15 }) | Select-Object -Last 1 }
+                if ($lg) { $e.adapter = Format-Adapter $lg.Mac }
+            } catch { }
         }
         $new += [pscustomobject]$e
     }
@@ -635,11 +875,26 @@ function Update-TouchLedger([string[]]$IbcLines, [string[]]$LauncherLines) {
         if ($ps -and $ps.sentHkt) {
             try { if ([math]::Abs(($v.Ts - [datetime]::ParseExact($ps.sentHkt, 'yyyy-MM-dd HH:mm:ss', $null)).TotalMinutes) -lt 10) { $w.trigger = 'proving' } } catch { }
         }
+        # A1: the adapter at this restart against the one the token was tied to
+        try {
+            $sa = @($adEv | Where-Object { $_.Kind -eq 'start' -and $_.Ts -le $v.Ts -and ($v.Ts - $_.Ts).TotalSeconds -le 120 }) | Select-Object -Last 1
+            if ($sa) {
+                $w.adapter = Format-Adapter $sa.Mac
+                $tm = Get-TokenAdapterAt $sa.Ts $adEv
+                if ($tm) { $w.loginAdapter = Format-Adapter $tm; $w.adapterMismatch = ($tm -ne $sa.Mac) }
+            }
+        } catch { }
         $new += [pscustomobject]$w
     }
     foreach ($e in $new) { Add-LedgerEntry $e }
-    # R1: a fresh full login arms one proving restart. Only on a real scan (tests inject lines).
+    # R1: a fresh full login arms one proving restart -- only when it is switched on (A2: off by
+    # default since 2026-12-17). Only on a real scan (tests inject lines).
     if (-not $PSBoundParameters.ContainsKey('IbcLines')) { try { $null = Request-ProvingRestart $new } catch { } }
+    # A1: remember which adapter the current token is tied to (after the entries above, which need
+    # the state as it was before). No state yet -> seed from the gateway's dated logs as well.
+    if (-not $PSBoundParameters.ContainsKey('IbcLines')) {
+        try { if (Read-AdapterState) { $null = Update-AdapterState $LauncherLines } else { $null = Update-AdapterState } } catch { }
+    }
     return $new
 }
 function Test-WeekSatisfied([datetime]$Now = (Get-HktNow)) {

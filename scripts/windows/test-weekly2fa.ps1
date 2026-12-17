@@ -513,17 +513,18 @@ TC 'R1 decision: within 60 min of the 05:45 daily restart -> skip; disarmed -> n
     $done = [pscustomobject]@{ authHkt = '2026-11-29 20:36:46'; authCause = 'x'; dueHkt = '2026-11-29 20:46:46'; status = 'done'; note = ''; sentHkt = ''; verdict = 'accepted' }
     Need ((PD '2026-11-29 20:50' -st $done).Action -eq 'none') 'done state must not run again'
 }
-TC 'R1 arming: fresh full auth arms (due +10 min); stale or token-login does not' {
+TC 'R1 arming (switched on): fresh full auth arms (due +10 min); stale or token-login does not' {
+    $on = @{ provingRestart = $true }
     $saved = $script:ProvingState; $script:ProvingState = Join-Path $env:TEMP "w2fa_prove_$PID.json"
     try {
         $fa = [pscustomobject]@{ kind = 'full-auth'; hkt = '2026-12-03 21:50:13 HKT'; cause = 'unknown' }
-        $s = Request-ProvingRestart @($fa) ([datetime]'2026-12-03 21:52')
+        $s = Request-ProvingRestart @($fa) ([datetime]'2026-12-03 21:52') -Cfg $on
         Need ($s -and $s.status -eq 'due' -and $s.dueHkt -eq '2026-12-03 22:00:13') "armed: $($s | ConvertTo-Json -Compress)"
         Need (Test-ProvingDue ([datetime]'2026-12-03 22:01') (Read-ProvingState)) 'not due at 22:01'
         Need (-not (Test-ProvingDue ([datetime]'2026-12-03 21:59') (Read-ProvingState))) 'due too early'
         Remove-Item $script:ProvingState -Force
-        Need ($null -eq (Request-ProvingRestart @($fa) ([datetime]'2026-12-04 05:00'))) 'stale (>6h) auth armed'
-        Need ($null -eq (Request-ProvingRestart @([pscustomobject]@{ kind = 'token-login'; hkt = '2026-12-03 21:50:13 HKT' }) ([datetime]'2026-12-03 21:52'))) 'token-login armed'
+        Need ($null -eq (Request-ProvingRestart @($fa) ([datetime]'2026-12-04 05:00') -Cfg $on)) 'stale (>6h) auth armed'
+        Need ($null -eq (Request-ProvingRestart @([pscustomobject]@{ kind = 'token-login'; hkt = '2026-12-03 21:50:13 HKT' }) ([datetime]'2026-12-03 21:52') -Cfg $on)) 'token-login armed'
     } finally { Remove-Item $script:ProvingState -Force -ErrorAction SilentlyContinue; $script:ProvingState = $saved }
 }
 TC 'R1 ledger: injected-line scans never arm a proving restart' {
@@ -623,6 +624,201 @@ TC 'claude-independence: running watchdog is not a descendant of claude.exe' {
         $id = $p.ParentProcessId
     }
     $chain -join ' <- '
+}
+
+# ---- 8f. RETRO_2FA_TRADES_2026-12-17: A1 adapter guard, A2 proving restart off ------------------
+$VPN = '00:FF:0F:2A:DD:62'; $WIFI = '68:8F:C9:22:12:F3'; $ETH = '88:AE:DD:41:09:57'
+$AdTable = @(
+    [pscustomobject]@{ Mac = $WIFI; Name = 'Wi-Fi 4'; Desc = 'AIC88DC USB WiFi'; IfIndex = 19; Up = $true }
+    [pscustomobject]@{ Mac = $VPN; Name = 'tap'; Desc = 'TAP-Windows Adapter V9 for OpenVPN Connect'; IfIndex = 4; Up = $true }
+    [pscustomobject]@{ Mac = $ETH; Name = 'eth'; Desc = 'Realtek PCIe GbE Family Controller'; IfIndex = 5; Up = $false }
+    [pscustomobject]@{ Mac = '00:15:5D:95:64:72'; Name = 'wsl'; Desc = 'Hyper-V Virtual Ethernet Adapter'; IfIndex = 56; Up = $true })
+# Dec 16 08:12 login on the VPN; Dec 17 05:45 restart on Wi-Fi (rejected); 08:45 login on Wi-Fi;
+# 08:57 restart on the VPN (rejected). Lines as the gateway writes them (token shortened).
+$AdLaunch = @(
+    '2026-12-16 08:11:55.402 INFO  [JTS-MiscUlrsRequester-5] - MACNetworkInfo created <77c3ae94|00:FF:0F:2A:DD:62|10.8.0.6>.'
+    '2026-12-16 08:12:14.408 INFO  [JTS-AuthDispatcherS2-18] - Converting SOFT token to TST [token=86012XXXXX..,prefix=77c3ae94|00:FF:0F:2A:DD:62TST]...'
+    '2026-12-17 05:45:11.893 INFO  [JTS-MiscUlrsRequester-5] - Updating machine info [connectionAddress=/192.168.31.232]...'
+    '2026-12-17 05:45:11.902 INFO  [JTS-MiscUlrsRequester-5] - MACNetworkInfo created <77c3ae94|68:8F:C9:22:12:F3|192.168.31.232>.'
+    '2026-12-17 05:45:14.069 INFO  [JTS-AuthDispatcherS2-18] -  NS_AUTH_START version=52 pwd=1 soft=0 token(s)=[token=5, tokenSubtype=4[Passkey]] initialTokenType=TST authenticationType=MARKET_DATA_CONNECTION'
+    '2026-12-17 05:45:14.071 INFO  [JTS-AuthDispatcherS2-18] - Authorization failed: <html>The security tokens associated with your login credentials have expired<br>(routinely)'
+    '2026-12-17 08:45:40.411 INFO  [JTS-MiscUlrsRequester-5] - MACNetworkInfo created <77c3ae94|68:8F:C9:22:12:F3|192.168.31.232>.'
+    '2026-12-17 08:45:59.944 INFO  [JTS-AuthDispatcherS2-18] - Converting SOFT token to TST [token=86012XXXXX..,prefix=77c3ae94|68:8F:C9:22:12:F3TST]...'
+    '2026-12-17 08:57:11.859 INFO  [JTS-MiscUlrsRequester-5] - MACNetworkInfo created <77c3ae94|00:FF:0F:2A:DD:62|10.8.0.6>.'
+    '2026-12-17 08:57:14.945 INFO  [JTS-AuthDispatcherS2-17] -  NS_AUTH_START version=52 pwd=1 soft=0 token(s)=[token=5, tokenSubtype=4[Passkey]] initialTokenType=TST authenticationType=MARKET_DATA_CONNECTION'
+    '2026-12-17 08:57:14.948 INFO  [JTS-AuthDispatcherS2-17] - Authorization failed: <html>The security tokens associated with your login credentials have expired<br>(routinely)')
+$AdCfg = Get-WeeklyConfig
+$AdCfg.adapterWarnMin = 10; $AdCfg.adapterQuietStart = '23:00'; $AdCfg.adapterQuietEnd = '08:00'
+function NewInc($since, $rec = $false, $pushed = $false, $last = $null) { @{ Since = $since; Recorded = $rec; Pushed = $pushed; LastPushAt = $last } }
+
+TC 'A2: the proving restart is off by default and in the live config' {
+    Need (-not (Test-ProvingEnabled @{ provingRestart = $false })) 'false reads as on'
+    Need (Test-ProvingEnabled @{ provingRestart = $true }) 'true reads as off'
+    Need (-not (Test-ProvingEnabled)) 'weekly-touch.json switches the proving restart ON'
+}
+TC 'A2: a full login does not arm a proving restart; -Force (on request) does' {
+    $saved = $script:ProvingState; $script:ProvingState = Join-Path $env:TEMP "w2fa_a2_$PID.json"
+    try {
+        $fa = [pscustomobject]@{ kind = 'full-auth'; hkt = '2026-12-17 08:46:06 HKT'; cause = 'token-rejected' }
+        Need ($null -eq (Request-ProvingRestart @($fa) ([datetime]'2026-12-17 08:48') -Cfg @{ provingRestart = $false })) 'armed while off'
+        Need (-not (Test-Path $script:ProvingState)) 'state file written while off'
+        $s = Request-ProvingRestart @($fa) ([datetime]'2026-12-17 21:00') -Force -Cfg @{ provingRestart = $false }
+        Need ($s -and $s.status -eq 'due' -and $s.forced -and $s.dueHkt -eq '2026-12-17 21:00:00') "forced: $($s | ConvertTo-Json -Compress)"
+    } finally { Remove-Item $script:ProvingState -Force -ErrorAction SilentlyContinue; $script:ProvingState = $saved }
+}
+TC 'A2: proving-restart.ps1 skips a state armed while switched off (before any RESTART)' {
+    $src = Get-Content (Join-Path $win 'proving-restart.ps1') -Raw
+    $gate = $src.IndexOf('if (-not $st.forced -and -not (Test-ProvingEnabled))')
+    $send = $src.IndexOf("Send-IbcCommand 'RESTART'")
+    Need ($gate -gt 0 -and $send -gt $gate) "gate at $gate, RESTART at $send"
+}
+TC 'A1 parser: start / login / restart-ok events with the adapter the gateway reported' {
+    $ev = @(Get-LauncherAdapterEvents ($AdLaunch + '2026-12-14 05:45:16.648 INFO  [JTS-AuthDispatcherS2-17] - Converting TST token to SOFT [token=86012XXXXX..,prefix=77c3ae94|00:FF:0F:2A:DD:62ST]...'))
+    Need ($ev.Count -eq 7) "events: $($ev.Count)"
+    Need ((@($ev | Where-Object Kind -eq 'start').Count -eq 4) -and (@($ev | Where-Object Kind -eq 'login').Count -eq 2) -and (@($ev | Where-Object Kind -eq 'restart-ok').Count -eq 1)) 'kinds'
+    Need ($ev[0].Mac -eq $VPN -and $ev[0].Ip -eq '10.8.0.6' -and $ev[2].Mac -eq $WIFI -and $ev[2].Ip -eq '192.168.31.232') 'mac/ip'
+    Need ($ev[1].Kind -eq 'login' -and $ev[1].Mac -eq $VPN -and $ev[1].Ts -eq [datetime]'2026-12-16 08:12:14') 'login event'
+    Need ($ev[6].Kind -eq 'restart-ok' -and $ev[6].Mac -eq $VPN) 'restart-ok event'
+}
+TC 'A1 labels: VPN / Wi-Fi / Ethernet / other / unknown; MAC forms normalised' {
+    Need ((Get-AdapterLabel $VPN $AdTable $AdCfg) -eq 'VPN') 'tap'
+    Need ((Get-AdapterLabel '68-8f-c9-22-12-f3' $AdTable $AdCfg) -eq 'Wi-Fi') 'wifi (dashes, lower case)'
+    Need ((Get-AdapterLabel $ETH $AdTable $AdCfg) -eq 'Ethernet') 'eth'
+    Need ((Get-AdapterLabel '00:15:5D:95:64:72' $AdTable $AdCfg) -eq 'other') 'hyper-v'
+    Need ((Get-AdapterLabel 'AA:BB:CC:DD:EE:FF' $AdTable $AdCfg) -eq 'other') 'not in table'
+    Need ((Get-AdapterLabel '' $AdTable $AdCfg) -eq 'unknown') 'empty'
+    Need ((Format-Adapter $VPN $AdTable $AdCfg) -eq "VPN ($VPN)") (Format-Adapter $VPN $AdTable $AdCfg)
+}
+TC 'A1 state: token follows the last login / accepted restart; previous kept; usual = last accepted restart' {
+    $saved = $script:AdapterState; $script:AdapterState = Join-Path $env:TEMP "w2fa_ad_$PID.json"
+    try {
+        $s = Update-AdapterState @($AdLaunch[0..1] + '2026-12-16 08:30:16.000 INFO  [JTS-AuthDispatcherS2-17] - Converting TST token to SOFT [token=8..,prefix=77c3ae94|00:FF:0F:2A:DD:62ST]...')
+        Need ($s.tokenMac -eq $VPN -and $s.tokenKind -eq 'restart-ok' -and $s.usualMac -eq $VPN) "after restart-ok: $($s | ConvertTo-Json -Compress)"
+        $s = Update-AdapterState $AdLaunch
+        Need ($s.tokenMac -eq $WIFI -and $s.tokenHkt -eq '2026-12-17 08:45:59' -and $s.prevTokenMac -eq $VPN -and $s.usualMac -eq $VPN) "after Wi-Fi login: $($s | ConvertTo-Json -Compress)"
+        $t0 = (Get-Item $script:AdapterState).LastWriteTimeUtc; Start-Sleep -Milliseconds 1100
+        $null = Update-AdapterState $AdLaunch
+        Need ((Get-Item $script:AdapterState).LastWriteTimeUtc -eq $t0) 'rewritten with nothing new'
+        # the 05:45 restart is in a log without its login: the state supplies the token's adapter
+        Need ((Get-TokenAdapterAt ([datetime]'2026-12-17 08:57:11') @() (Read-AdapterState)) -eq $WIFI) 'token at 08:57'
+        Need ((Get-TokenAdapterAt ([datetime]'2026-12-17 05:45:11') @() (Read-AdapterState)) -eq $VPN) 'token at 05:45 (previous)'
+    } finally { Remove-Item $script:AdapterState -Force -ErrorAction SilentlyContinue; $script:AdapterState = $saved }
+}
+TC 'A1 ledger: full login carries its adapter; a restart on another adapter is marked adapterMismatch' {
+    $tmp = Join-Path $env:TEMP "w2fa_adl_$PID"; New-Item -ItemType Directory -Force $tmp | Out-Null
+    $saved = $script:LedgerFile, $script:WeeklyState, $script:DownState, $script:AdapterState
+    $script:LedgerFile = Join-Path $tmp 'l.jsonl'; $script:WeeklyState = Join-Path $tmp 's.json'; $script:DownState = Join-Path $tmp 'd.json'; $script:AdapterState = Join-Path $tmp 'a.json'
+    $global:IbkrAdapterTableOverride = $AdTable; $global:IbkrNowOverride = [datetime]'2026-12-17 09:10:00'
+    try {
+        $ibc = @('2026-12-17 08:45:45:000 IBC: Second Factor Authentication initiated', '2026-12-17 08:46:06:000 IBC: Login has completed')
+        $n = @(Update-TouchLedger -IbcLines $ibc -LauncherLines $AdLaunch)
+        $fa = @($n | Where-Object kind -eq 'full-auth'); $wr = @($n | Where-Object kind -eq 'warm-restart')
+        Need ($fa.Count -eq 1 -and $fa[0].adapter -eq "Wi-Fi ($WIFI)") "full-auth: $($fa | ConvertTo-Json -Compress)"
+        Need ($wr.Count -eq 2) "warm restarts: $($wr.Count)"
+        Need ($wr[0].verdict -eq 'rejected' -and $wr[0].adapter -eq "Wi-Fi ($WIFI)" -and $wr[0].loginAdapter -eq "VPN ($VPN)" -and $wr[0].adapterMismatch -eq $true) "05:45: $($wr[0] | ConvertTo-Json -Compress)"
+        Need ($wr[1].verdict -eq 'rejected' -and $wr[1].adapter -eq "VPN ($VPN)" -and $wr[1].loginAdapter -eq "Wi-Fi ($WIFI)" -and $wr[1].adapterMismatch -eq $true) "08:57: $($wr[1] | ConvertTo-Json -Compress)"
+        Need (-not (Test-Path $script:AdapterState)) 'an injected-line scan wrote the adapter state'
+        # same adapter at login and restart -> no mismatch flag
+        $same = @($AdLaunch[0..1] + '2026-12-16 21:00:11.000 INFO  [T] - MACNetworkInfo created <77c3ae94|00:FF:0F:2A:DD:62|10.8.0.6>.' +
+            '2026-12-16 21:00:14.000 INFO  [T] -  NS_AUTH_START version=52 pwd=1 soft=0 initialTokenType=TST x')
+        Remove-Item $script:LedgerFile -Force
+        $w2 = @(Update-TouchLedger -IbcLines @() -LauncherLines $same | Where-Object kind -eq 'warm-restart')
+        Need ($w2.Count -eq 1 -and $w2[0].verdict -eq 'accepted' -and $w2[0].adapterMismatch -eq $false) "same adapter: $($w2 | ConvertTo-Json -Compress)"
+    } finally {
+        $global:IbkrAdapterTableOverride = $null; $global:IbkrNowOverride = $null
+        $script:LedgerFile, $script:WeeklyState, $script:DownState, $script:AdapterState = $saved; Remove-Item $tmp -Recurse -Force
+    }
+}
+TC 'A1 guard: Dec 16 replay -- VPN off 22:32 -> ledger line + ONE push at 22:42, nothing after' {
+    $d = Get-AdapterGuardAction ([datetime]'2026-12-16 22:32') $VPN $WIFI (NewInc $null) $AdCfg
+    Need ($d.State -eq 'mismatch' -and $d.Since -eq [datetime]'2026-12-16 22:32' -and -not $d.Record -and -not $d.Push) "first look: $($d | ConvertTo-Json -Compress)"
+    $d = Get-AdapterGuardAction ([datetime]'2026-12-16 22:41') $VPN $WIFI (NewInc ([datetime]'2026-12-16 22:32')) $AdCfg
+    Need (-not $d.Record -and -not $d.Push) '9 min: too early'
+    $d = Get-AdapterGuardAction ([datetime]'2026-12-16 22:42') $VPN $WIFI (NewInc ([datetime]'2026-12-16 22:32')) $AdCfg
+    Need ($d.Record -and $d.Push -and $d.Minutes -eq 10) "10 min: $($d | ConvertTo-Json -Compress)"
+    $d = Get-AdapterGuardAction ([datetime]'2026-12-16 22:43') $VPN $WIFI (NewInc ([datetime]'2026-12-16 22:32') $true $true ([datetime]'2026-12-16 22:42')) $AdCfg
+    Need (-not $d.Record -and -not $d.Push) 'second push / second ledger line'
+}
+TC 'A1 guard: night (23:00-08:00) records but does not push; 08:00 pushes if it still differs' {
+    $d = Get-AdapterGuardAction ([datetime]'2026-12-16 23:40') $VPN $WIFI (NewInc ([datetime]'2026-12-16 23:30')) $AdCfg
+    Need ($d.Record -and -not $d.Push) "23:40: $($d | ConvertTo-Json -Compress)"
+    $d = Get-AdapterGuardAction ([datetime]'2026-12-17 07:59') $VPN $WIFI (NewInc ([datetime]'2026-12-16 23:30') $true) $AdCfg
+    Need (-not $d.Record -and -not $d.Push) '07:59 pushed'
+    $d = Get-AdapterGuardAction ([datetime]'2026-12-17 08:00') $VPN $WIFI (NewInc ([datetime]'2026-12-16 23:30') $true) $AdCfg
+    Need (-not $d.Record -and $d.Push) "08:00: $($d | ConvertTo-Json -Compress)"
+}
+TC 'A1 guard: weekend hold and the 3 h gap suppress the push; no reading changes nothing; match ends it' {
+    $inc = NewInc ([datetime]'2026-12-19 10:00')
+    Need (-not (Get-AdapterGuardAction ([datetime]'2026-12-19 10:15') $VPN $WIFI $inc $AdCfg $true).Push) 'pushed in the weekend hold'
+    Need ((Get-AdapterGuardAction ([datetime]'2026-12-19 10:15') $VPN $WIFI $inc $AdCfg $true).Record) 'not recorded in the weekend hold'
+    Need (-not (Get-AdapterGuardAction ([datetime]'2026-12-16 15:00') $VPN $WIFI (NewInc ([datetime]'2026-12-16 14:45') $false $false ([datetime]'2026-12-16 13:00')) $AdCfg).Push) 'pushed 2 h after the last push'
+    Need ((Get-AdapterGuardAction ([datetime]'2026-12-16 16:00') $VPN $WIFI (NewInc ([datetime]'2026-12-16 14:45') $true $false ([datetime]'2026-12-16 13:00')) $AdCfg).Push) 'no push 3 h after the last one'
+    $u = Get-AdapterGuardAction ([datetime]'2026-12-16 15:00') $VPN '' (NewInc ([datetime]'2026-12-16 14:45')) $AdCfg
+    Need ($u.State -eq 'unknown' -and $u.Since -eq [datetime]'2026-12-16 14:45' -and -not $u.Record -and -not $u.Push) "no route: $($u | ConvertTo-Json -Compress)"
+    Need ((Get-AdapterGuardAction ([datetime]'2026-12-16 15:00') '' $WIFI (NewInc $null) $AdCfg).State -eq 'unknown') 'no token adapter'
+    $ok = Get-AdapterGuardAction ([datetime]'2026-12-16 15:05') $VPN $VPN (NewInc ([datetime]'2026-12-16 14:45') $true $true) $AdCfg
+    Need ($ok.State -eq 'ok' -and $ok.Restored -and $ok.Minutes -eq 20 -and $null -eq $ok.Since) "restored: $($ok | ConvertTo-Json -Compress)"
+    $blip = Get-AdapterGuardAction ([datetime]'2026-12-16 14:47') $VPN $VPN (NewInc ([datetime]'2026-12-16 14:45')) $AdCfg
+    Need ($blip.State -eq 'ok' -and -not $blip.Restored) 'a 2-min blip counted as an incident'
+    Need ((Get-AdapterGuardAction ([datetime]'2026-12-16 15:00') $VPN $VPN (NewInc $null) $AdCfg).State -eq 'ok') 'steady state'
+}
+TC 'A1 warning text: VPN off / VPN on / other change, with the restart time' {
+    $a = Get-AdapterMismatchText 'VPN' 'Wi-Fi' '2026-12-16 08:12:14' 345
+    Need ($a -match 'the VPN is OFF' -and $a -match '05:45 restart' -and $a -match 'back on') $a
+    $b = Get-AdapterMismatchText 'Wi-Fi' 'VPN' '2026-12-17 08:45:59' 345
+    Need ($b -match 'the VPN is ON' -and $b -match 'logged in with it OFF') $b
+    $c = Get-AdapterMismatchText 'Wi-Fi' 'Ethernet' '' -1
+    Need ($c -match 'from Wi-Fi to Ethernet' -and $c -match 'next daily restart') $c
+    Need (($a + $b + $c) -notmatch '[^\x20-\x7E]') 'non-ASCII in a push text'
+}
+TC 'A1 incident survives a watchdog restart (read back from the ledger)' {
+    $rows = @(
+        [pscustomobject]@{ kind = 'adapter-mismatch'; id = 'adapter-mismatch:20261216T100000'; hkt = '2026-12-16 10:10:00 HKT'; sinceHkt = '2026-12-16 10:00:00 HKT'; pushed = $true }
+        [pscustomobject]@{ kind = 'adapter-end'; hkt = '2026-12-16 10:30:00 HKT'; sinceHkt = '2026-12-16 10:00:00 HKT'; end = 'matched' }
+        [pscustomobject]@{ kind = 'full-auth'; hkt = '2026-12-16 20:00:00 HKT' })
+    $i = Get-AdapterIncidentFromLedger $rows
+    Need ($null -eq $i.Since -and -not $i.Recorded -and $i.LastPushAt -eq [datetime]'2026-12-16 10:10:00') "closed: $($i | ConvertTo-Json -Compress)"
+    $rows += [pscustomobject]@{ kind = 'adapter-mismatch'; id = 'adapter-mismatch:20261216T233000'; hkt = '2026-12-16 23:40:00 HKT'; sinceHkt = '2026-12-16 23:30:00 HKT'; pushed = $false }
+    $i = Get-AdapterIncidentFromLedger $rows
+    Need ($i.Since -eq [datetime]'2026-12-16 23:30:00' -and $i.Recorded -and -not $i.Pushed) "open, not pushed: $($i | ConvertTo-Json -Compress)"
+    $rows += [pscustomobject]@{ kind = 'adapter-mismatch'; id = 'adapter-mismatch:20261216T233000:push'; hkt = '2026-12-17 08:00:00 HKT'; sinceHkt = '2026-12-16 23:30:00 HKT'; pushed = $true }
+    $i = Get-AdapterIncidentFromLedger $rows
+    Need ($i.Pushed -and $i.LastPushAt -eq [datetime]'2026-12-17 08:00:00') "open, pushed: $($i | ConvertTo-Json -Compress)"
+    Need ($null -eq (Get-AdapterIncidentFromLedger @()).Since) 'empty ledger'
+}
+TC 'A1 boot wait: Dec 15 replay -- gateway waits for the VPN instead of logging in on Wi-Fi' {
+    $w = Get-BootVpnWait 15 'Wi-Fi' $true 'VPN' 180
+    Need (-not $w.Go -and $w.Note -match 'waiting for the VPN') "15 s: $($w | ConvertTo-Json -Compress)"
+    Need (-not (Get-BootVpnWait 60 'Wi-Fi' $true 'VPN' 180).Go) '60 s: gave up'
+    $g = Get-BootVpnWait 75 'VPN' $true 'VPN' 180
+    Need ($g.Go -and $g.Note -match 'VPN is up') "75 s VPN up: $($g | ConvertTo-Json -Compress)"
+    $t = Get-BootVpnWait 180 'Wi-Fi' $true 'VPN' 180
+    Need ($t.Go -and $t.Note -match 'did not come up within 180s' -and $t.Note -match 'Wi-Fi') "timeout: $($t | ConvertTo-Json -Compress)"
+}
+TC 'A1 boot wait: no VPN client -> 45 s; no network yet -> keeps waiting; usual Wi-Fi -> 90 s; 0 = off' {
+    Need (-not (Get-BootVpnWait 30 'Wi-Fi' $false '' 180).Go) 'gave up before 45 s'
+    Need ((Get-BootVpnWait 45 'Wi-Fi' $false '' 180).Go) 'still waiting with no VPN client'
+    Need (-not (Get-BootVpnWait 60 '' $false '' 180).Go) 'launched with no route to IBKR'
+    Need ((Get-BootVpnWait 180 '' $false '' 180).Go) 'never launches without a network'
+    Need (-not (Get-BootVpnWait 80 'Wi-Fi' $true 'Wi-Fi' 180).Go) 'usual Wi-Fi: gave up before 90 s'
+    Need ((Get-BootVpnWait 90 'Wi-Fi' $true 'Wi-Fi' 180).Go) 'usual Wi-Fi: waited past 90 s'
+    Need ((Get-BootVpnWait 0 'Wi-Fi' $true 'VPN' 0).Go) 'bootVpnWaitSec=0 still waits'
+    Need ((Get-BootVpnWait 0 'VPN' $true 'VPN' 180).Go) 'VPN already up but waiting'
+}
+TC 'A1 wiring: autostart waits before it launches; watchdog runs the guard; login logs the adapter' {
+    $a = Get-Content (Join-Path $win 'ibkr-live-autostart.ps1') -Raw
+    Need ($a.IndexOf('Get-BootVpnWait') -gt 0 -and $a.IndexOf('Get-BootVpnWait') -lt $a.IndexOf('start_hidden.vbs')) 'autostart: wait is not before the launch'
+    $w = Get-Content (Join-Path $repo 'watchdog.ps1') -Raw
+    Need ($w -match 'Get-AdapterGuardAction' -and $w -match "kind = 'adapter-mismatch'" -and $w -match 'gateway:adapter') 'watchdog: guard missing'
+    $l = Get-Content (Join-Path $win 'ibkr-live-login.ps1') -Raw
+    Need ($l.IndexOf('adapter guard: this login will be tied to') -lt $l.IndexOf('start_hidden.vbs')) 'login: adapter not logged before the launch'
+}
+TC 'A1 live: the route to IBKR resolves to a known adapter (skipped when offline)' {
+    $r = Get-RouteAdapter
+    if (-not $r.Peer) { return 'no DNS answer for the IBKR server -- skipped' }
+    if (-not $r.Mac) { return "no route to $($r.Peer) -- skipped" }
+    Need ((Get-AdapterLabel $r.Mac) -in 'VPN', 'Wi-Fi', 'Ethernet') "route adapter $($r.Mac) has label $(Get-AdapterLabel $r.Mac)"
+    Format-Adapter $r.Mac
 }
 
 # ---- 9. live health --------------------------------------------------------------------------

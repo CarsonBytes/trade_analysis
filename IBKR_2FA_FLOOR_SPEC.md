@@ -3,6 +3,10 @@
 Status: **F4 BUILT 2026-12-03** (user: "Yes, build F4"): R1 proving restart, R2 tidy stop, P1-a
 prompt only when present. See §6. The other decisions (F1–F3, F5–F7) are still open.
 **P1-a amended 2026-12-04** (`RETRO_RELOGIN_2026-12-04.md` S1–S4, user: "Yes, build S1–S4"): see §2.5 and §7.
+**Superseded in part 2026-12-17** (`RETRO_2FA_TRADES_2026-12-17.md`): the "first restart" theory of §1.3 is
+wrong. IBKR rejects a restart token when the network adapter differs from the login's (VPN on/off). The
+**R1 proving restart is switched OFF** (A2), F5 (dedicated username) is withdrawn, and an adapter guard (A1)
+is built instead. R2 tidy stop and P1-a stay.
 
 User ask, 2026-12-03: "also make sure no need 2fa as less frequent as possible, retro and suggest spec, i
 thought it just need once 1 week?!"

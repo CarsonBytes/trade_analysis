@@ -50,6 +50,31 @@ if (-not $lock) { Log "another login run holds the lock -- leaving it to that ru
 
 if (-not (Get-IbcLiveProcs)) {
     if (-not (Test-LaunchBudget)) { Log "launch budget exhausted (3/30min) -- not launching"; exit 4 }
+    # A1 adapter guard (RETRO_2FA_TRADES_2026-12-17): IBKR ties the restart token to the adapter the
+    # gateway sees when it logs in. This script used to launch ~60 s BEFORE OpenVPN Connect connected,
+    # so every reboot login was tied to Wi-Fi and its first restart (VPN up by then) was rejected.
+    # Wait for the VPN (bootVpnWaitSec, 3 min at most) before the gateway starts.
+    try {
+        $cfg = Get-WeeklyConfig
+        $ast = Update-AdapterState
+        $usual = if ($ast -and $ast.usualMac) { Get-AdapterLabel $ast.usualMac } else { '' }
+        $w0 = Get-Date; $told = $false
+        while ($true) {
+            $ra = Get-RouteAdapter
+            $lbl = if ($ra.Mac) { Get-AdapterLabel $ra.Mac } else { '' }
+            $bw = Get-BootVpnWait ([int]((Get-Date) - $w0).TotalSeconds) $lbl (Test-VpnClientRunning $cfg) $usual ([int]$cfg.bootVpnWaitSec)
+            if ($bw.Go) {
+                Log ("adapter guard: {0}; this login will be tied to {1} (usual: {2})" -f $bw.Note, $(if ($ra.Mac) { Format-Adapter $ra.Mac } else { 'unknown' }), $(if ($usual) { $usual } else { 'not known yet' }))
+                break
+            }
+            if (-not $told) {
+                $told = $true
+                Log "adapter guard: $($bw.Note)"
+                Show-IbkrToast 'IBKR login: waiting for the VPN' 'The passkey prompt starts once the VPN is connected (3 min at most), so that the 05:45 restart needs no second touch.'
+            }
+            Start-Sleep -Seconds 5
+        }
+    } catch { Log "adapter guard threw: $_ -- launching without waiting" }
     Archive-IbcLogs 'autostart' | Out-Null
     Register-IbcLaunch 'autostart'
     Log "launching IBC-Live (hidden)"

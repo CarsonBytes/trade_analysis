@@ -105,6 +105,11 @@ $relayGraceCycles   = 6
 #  - RETRO_RELOGIN_2026-12-04 S1-S3: a locked PC is "nobody there"; >= 30 min between
 #    auto-prompts; after 2 auto-prompts with no touch (or 1 whose passkey dialog never appeared)
 #    no more auto-prompts -- one page asks for a YubiKey replug, which starts the login.
+#  - RETRO_2FA_TRADES_2026-12-17 A1 (adapter guard): IBKR ties the restart token to the network
+#    adapter of the login. About once a minute, while the gateway is up, compare the adapter the
+#    route to IBKR uses now with the login's; after adapterWarnMin (10) min on another one, write
+#    an adapter-mismatch ledger line and send ONE push (not 23:00-08:00 HKT, not in the weekend hold).
+#    A2: the proving restart is OFF (weekly-touch.json provingRestart; on request: -Arm).
 #  - the touch ledger is refreshed every ~5 min; failing \IBKR\* tasks page (hourly check).
 $freezeAfterCycles = 360   # 2h
 $freezeEveryCycles = 180   # then every 1h
@@ -318,6 +323,9 @@ $gwFirstPromptAt = $null        # S2: HKT of the incident's first auto-launch
 $gwAwaitReplug = $false         # S2: auto-prompts got nowhere -> wait for a key replug / the shortcut
 $gwKeyArrival = ''              # S2: YubiKey last-arrival stamp last cycle (a change = replugged)
 $promptGapCycles = 90           # S3 (RETRO_RELOGIN_2026-12-04): >= 30 min between auto-launches
+# A1 adapter guard: the current incident (an open one is picked up again from the ledger)
+$agInc = @{ Since = $null; Recorded = $false; Pushed = $false; LastPushAt = $null }
+try { $agInc = Get-AdapterIncidentFromLedger } catch { }
 
 Write-Log ("watchdog started (every ${checkIntervalSec}s; paper:18080, live:18081; " +
            "container grace ${containerGraceCycles} cycles, WSL grace ${wslGraceCycles}, " +
@@ -460,6 +468,57 @@ while ($true) {
                     if (Start-LiveLogin) { Write-Log "auto-launched ibkr-live-login.ps1 (down ${mins}min; $tag; auto-prompts this incident: $gwAutoPrompts)" }
                 }
             }
+        }
+
+        # A1 adapter guard: about once a minute while the gateway is up.
+        if ($cycle % 3 -eq 1) {
+            try {
+                if ($gwFail -eq 0) {
+                    $ra = Get-RouteAdapter
+                    $ast = Read-AdapterState
+                    # a login may be newer than the last ledger scan: refresh before calling it a mismatch
+                    if ($ra.Mac -and (-not $ast -or "$($ast.tokenMac)" -ne $ra.Mac)) { $ast = Update-AdapterState }
+                    $nowA = Get-HktNow
+                    $acfg = Get-WeeklyConfig
+                    $ag = Get-AdapterGuardAction $nowA "$($ast.tokenMac)" "$($ra.Mac)" $agInc $acfg $hold
+                    if ($ag.State -eq 'mismatch') {
+                        if (-not $agInc.Since) { Write-Log "adapter guard: the route to IBKR now uses $(Format-Adapter $ra.Mac); the login was on $(Format-Adapter $ast.tokenMac) -- warning if it stays so for $($acfg.adapterWarnMin) min" }
+                        $agInc.Since = $ag.Since
+                        if ($ag.Record -or $ag.Push) {
+                            $txt = Get-AdapterMismatchText (Get-AdapterLabel $ast.tokenMac) (Get-AdapterLabel $ra.Mac) "$($ast.tokenHkt)" (Get-AutoRestartMinutes)
+                            Add-LedgerEntry ([ordered]@{ id = ('adapter-mismatch:{0}{1}' -f ([datetime]$ag.Since).ToString('yyyyMMddTHHmmss'), $(if ($ag.Record) { '' } else { ':push' }))
+                                kind = 'adapter-mismatch'; hkt = (Format-Hkt $nowA); sinceHkt = (Format-Hkt ([datetime]$ag.Since))
+                                loginAdapter = (Format-Adapter $ast.tokenMac); nowAdapter = (Format-Adapter $ra.Mac); pushed = [bool]$ag.Push })
+                            $agInc.Recorded = $true
+                            if ($ag.Push) {
+                                $agInc.Pushed = $true; $agInc.LastPushAt = $nowA
+                                Write-Log "PAGE (adapter): $txt"
+                                Send-Alert "critical" "gateway:adapter" $txt
+                            } else {
+                                Write-Log "adapter guard: MISMATCH for $($ag.Minutes) min (login $(Format-Adapter $ast.tokenMac), now $(Format-Adapter $ra.Mac)) -- in the ledger; no push now (night hours, weekend hold, or one was sent in the last 3 h)"
+                            }
+                        }
+                    } elseif ($ag.State -eq 'ok') {
+                        if ($agInc.Since) {
+                            if ($ag.Restored) {
+                                Add-LedgerEntry ([ordered]@{ id = ('adapter-end:{0}' -f $nowA.ToString('yyyyMMddTHHmmss')); kind = 'adapter-end'; hkt = (Format-Hkt $nowA)
+                                    sinceHkt = (Format-Hkt ([datetime]$agInc.Since)); minutes = $ag.Minutes; end = 'matched'; adapter = (Format-Adapter $ra.Mac) })
+                                Write-Log "adapter guard: back on the login's adapter ($(Format-Adapter $ra.Mac)) after $($ag.Minutes) min"
+                                if ($agInc.Pushed) { Send-Alert "error" "gateway:adapter-ok" "LIVE gateway: back on the login's network adapter ($(Get-AdapterLabel $ra.Mac)) after $($ag.Minutes) min -- the next restart should need no touch" }
+                            } else { Write-Log "adapter guard: back on the login's adapter after $($ag.Minutes) min (under the warning threshold)" }
+                        }
+                        $agInc.Since = $null; $agInc.Recorded = $false; $agInc.Pushed = $false
+                    }
+                } elseif ($gwFail -ge $gatewayGraceCycles -and $agInc.Since) {
+                    if ($agInc.Recorded) {
+                        $nowA = Get-HktNow
+                        Add-LedgerEntry ([ordered]@{ id = ('adapter-end:{0}' -f $nowA.ToString('yyyyMMddTHHmmss')); kind = 'adapter-end'; hkt = (Format-Hkt $nowA)
+                            sinceHkt = (Format-Hkt ([datetime]$agInc.Since)); end = 'gateway-down' })
+                    }
+                    Write-Log "adapter guard: the gateway is down -- incident closed (any restart verdict is in the ledger)"
+                    $agInc.Since = $null; $agInc.Recorded = $false; $agInc.Pushed = $false
+                }
+            } catch { Write-Log "adapter guard threw: $_" }
         }
 
         if (Test-RelayUp) {

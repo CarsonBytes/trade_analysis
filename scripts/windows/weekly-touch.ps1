@@ -118,8 +118,11 @@ switch ($Phase) {
         $warm = @($rows | Where-Object { $_.kind -eq 'warm-restart' })
         $rej = @($warm | Where-Object { $_.verdict -ne 'accepted' })
         $detail = ($unpl | ForEach-Object { "$($_.hkt) $($_.cause)" }) -join '; '
-        $msg = "IBKR touches, 7d to {0}: {1} full logins ({2} planned, {3} unplanned{4}); warm restarts {5} ok / {6} failed" -f `
-            (Format-Hkt $now), $full.Count, ($full.Count - $unpl.Count), $unpl.Count, $(if ($detail) { ": $detail" } else { '' }), ($warm.Count - $rej.Count), $rej.Count
+        # A1: restarts that ran on another adapter than the login's, and warnings sent before one
+        $mis = @($warm | Where-Object { $_.adapterMismatch }).Count
+        $warn = @($rows | Where-Object { $_.kind -eq 'adapter-mismatch' -and $_.id -notmatch ':push$' }).Count
+        $msg = "IBKR touches, 7d to {0}: {1} full logins ({2} planned, {3} unplanned{4}); warm restarts {5} ok / {6} failed; adapter (VPN) mismatch: {7} at a restart, {8} warned" -f `
+            (Format-Hkt $now), $full.Count, ($full.Count - $unpl.Count), $unpl.Count, $(if ($detail) { ": $detail" } else { '' }), ($warm.Count - $rej.Count), $rej.Count, $mis, $warn
         Log $msg
         if ($DryRun) { exit 0 }
         $st.reportWeek = $rk; Save-WeeklyState $st
